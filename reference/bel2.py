@@ -1,8 +1,8 @@
-"""Reference zero-dependency Python 3 encoder/decoder for Terminal Audio Protocol (ESC _ A)."""
+"""Reference zero-dependency Python 3 encoder/decoder for BEL2 (Terminal Audio Protocol, ESC _ A)."""
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Tuple
 
 APC_PREFIX = b"\x1b_A"
@@ -17,7 +17,7 @@ MAX_CAPTURE_CREDITS = 64
 
 
 @dataclass
-class TapMessage:
+class Bel2Message:
     keys: Dict[str, str]
     payload: bytes = b""
 
@@ -37,15 +37,15 @@ class TapMessage:
 def encode_message(keys: Dict[str, object], payload: bytes = b"") -> bytes:
     """Encode a single ESC _ A control+payload APC message."""
     if not keys:
-        raise ValueError("TAP message requires at least one control key")
+        raise ValueError("BEL2 message requires at least one control key")
     parts: List[str] = []
     for k, v in keys.items():
         ks = str(k)
         vs = str(v)
         if not ks or not ks.isalnum() or not ks[0].isalpha():
-            raise ValueError(f"Invalid TAP key: {ks!r}")
+            raise ValueError(f"Invalid BEL2 key: {ks!r}")
         if any(c in vs for c in (",", ";", "\x1b", "\r", "\n")):
-            raise ValueError(f"Invalid characters in TAP value for {ks}: {vs!r}")
+            raise ValueError(f"Invalid characters in BEL2 value for {ks}: {vs!r}")
         parts.append(f"{ks}={vs}")
     ctrl = ",".join(parts).encode("ascii")
     if payload:
@@ -130,7 +130,7 @@ def encode_chunked(
     payload: bytes,
     max_b64_chunk: int = DEFAULT_CHUNK_B64,
 ) -> List[bytes]:
-    """Encode a TAP message split into <= max_b64_chunk base64 APC chunks."""
+    """Encode a BEL2 message split into <= max_b64_chunk base64 APC chunks."""
     if max_b64_chunk < 4:
         raise ValueError("max_b64_chunk must be >= 4")
     chunk_cap = (max_b64_chunk // 4) * 4
@@ -158,7 +158,7 @@ def encode_chunked(
     return chunks
 
 
-def decode_message(frame: bytes) -> TapMessage:
+def decode_message(frame: bytes) -> Bel2Message:
     """Decode a single complete ESC _ A ... ESC \\ APC message."""
     if not (frame.startswith(APC_PREFIX) and frame.endswith(ST)):
         raise ValueError("Missing ESC _ A ... ESC \\ envelope")
@@ -179,29 +179,26 @@ def decode_message(frame: bytes) -> TapMessage:
             raise ValueError(f"Empty key or value in {pair!r}")
         keys[k] = v
 
-    # Control replies carry plain text payload (e.g. "OK" or "EPERM:denied")
-    # when neither action `a=` nor chunk marker `m=` is present.
     if payload_b and ("a" in keys or "m" in keys):
         pad = (-len(payload_b)) % 4
         payload = base64.b64decode(payload_b + (b"=" * pad), validate=True)
     else:
         payload = payload_b
-    return TapMessage(keys=keys, payload=payload)
+    return Bel2Message(keys=keys, payload=payload)
 
 
-class TapStreamParser:
+class Bel2StreamParser:
     """Incremental byte-stream parser extracting ESC _ A messages and reassembling m=1 chunks."""
 
     def __init__(self) -> None:
         self._buf = bytearray()
         self._pending: Dict[int, Tuple[Dict[str, str], bytearray]] = {}
 
-    def feed(self, data: bytes) -> Iterator[TapMessage]:
+    def feed(self, data: bytes) -> Iterator[Bel2Message]:
         self._buf.extend(data)
         while True:
             start = self._buf.find(APC_PREFIX)
             if start < 0:
-                # Keep trailing 2 bytes in case ESC _ splits across reads
                 if len(self._buf) > 2:
                     del self._buf[:-2]
                 return
@@ -221,7 +218,7 @@ class TapStreamParser:
                     del self._pending[sid]
                     final_keys = dict(orig_keys)
                     final_keys.pop("m", None)
-                    yield TapMessage(keys=final_keys, payload=bytes(acc))
+                    yield Bel2Message(keys=final_keys, payload=bytes(acc))
             elif msg.more:
                 self._pending[sid] = (dict(msg.keys), bytearray(msg.payload))
             else:

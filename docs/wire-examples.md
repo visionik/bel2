@@ -83,9 +83,9 @@ C -> T: \x1b_Aa=c,i=20,q=2\x1b\\
 ## 5. Local Zero-Copy POSIX Shared Memory Ring Buffer (`t=s`)
 
 ```text
-# Client creates POSIX SHM "/tap-4291-10" (192-byte header + 65536-byte ring = 65728 bytes)
-# Base64("/tap-4291-10") = "L3RhcC00MjkxLTEw"
-C -> T: \x1b_Aa=o,i=10,d=out,f=s16le,r=48000,c=2,t=s,S=65728;L3RhcC00MjkxLTEw\x1b\\
+# Client creates POSIX SHM "/bel2-4291-10" (192-byte header + 65536-byte ring = 65728 bytes)
+# Base64("/bel2-4291-10") = "L2JlbDItNDI5MS0xMA=="
+C -> T: \x1b_Aa=o,i=10,d=out,f=s16le,r=48000,c=2,t=s,S=65728;L2JlbDItNDI5MS0xMA==\x1b\\
 T -> C: \x1b_Ai=10,t=s,r=48000,c=2;OK\x1b\\
 
 # Audio now flows lock-free through SHM with ZERO PTY bytes!

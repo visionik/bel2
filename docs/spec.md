@@ -1,4 +1,4 @@
-# Terminal Audio Protocol (`ESC _ A`) — Formal Specification v0.1 (Draft)
+# BEL2 — Terminal Audio Protocol (`ESC _ A`) Specification v0.1 (Draft)
 
 The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119.
 
@@ -325,16 +325,16 @@ Performing AEC inside the local terminal eliminates SSH network jitter from the 
 
 For local applications (e.g., MAME, `ffplay`, DAWs) running on the same host as the terminal, `t=s` eliminates base64 encoding and PTY copy overhead completely:
 
-1. Client creates a POSIX SHM segment (`shm_open("/tap-<pid>-<id>", O_CREAT|O_RDWR|O_EXCL, 0600)`) sized to `sizeof(tap_shm_header_t) + ring_bytes`.
+1. Client creates a POSIX SHM segment (`shm_open("/bel2-<pid>-<id>", O_CREAT|O_RDWR|O_EXCL, 0600)`) sized to `sizeof(bel2_shm_header_t) + ring_bytes`.
 2. Client sends `a=o,i=10,d=out,f=s16le,r=48000,c=2,t=s,S=<total_bytes>;<base64(shm_name)>`.
 3. Terminal maps the SHM segment (`PROT_READ | PROT_WRITE`), validates magic/version, **unlinks the SHM name** (matching Kitty Graphics `t=s` leak-prevention semantics!), and replies `OK`.
 4. Client writes interleaved PCM frames into the lock-free SPSC ring using C11 acquire/release atomics (`write_pos`); terminal audio callback reads (`read_pos`). No per-frame APC is required!
 
-### 8.1 `tap_shm_header_t` (64-Byte Cache-Line Aligned)
+### 8.1 `bel2_shm_header_t` (64-Byte Cache-Line Aligned)
 
 ```c
 typedef struct {
-    uint32_t magic;        /* 0x54415031 ("TAP1") */
+    uint32_t magic;        /* 0x42454C32 ("BEL2") */
     uint32_t version;      /* 1 */
     uint32_t format;       /* 1 = s16le, 2 = f32le */
     uint32_t sample_rate;  /* e.g. 48000 */
@@ -352,7 +352,7 @@ typedef struct {
     uint32_t underruns;
     uint32_t overruns;
     uint64_t pad2[5];
-} tap_shm_header_t;        /* 192 bytes total (3 x 64B cache lines) */
+} bel2_shm_header_t;       /* 192 bytes total (3 x 64B cache lines) */
 ```
 
 ---
