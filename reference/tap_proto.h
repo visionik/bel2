@@ -2,7 +2,7 @@
  * tap_proto.h — Single-header C99 reference encoder/decoder & SHM ring header
  * for Terminal Audio Protocol (ESC _ A ... ESC \), v0.1-draft.
  *
- * Zlib License (c) 2026 Visionik
+ * Zlib License (c) 2026 Jonathan Taylor
  */
 #ifndef TAP_PROTO_H_
 #define TAP_PROTO_H_
