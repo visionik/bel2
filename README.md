@@ -107,7 +107,7 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 - [docs/spec.md](docs/spec.md) — Complete formal RFC-2119 specification (`BEL2 v0.1-draft`)
 - [docs/libghostty-architecture.md](docs/libghostty-architecture.md) — 3-layer implementation blueprint for `libghostty-vt` / Ghostty / Rex (Layer 1 protocol, Layer 2 codecs & optional bus mixer, Layer 3 OS audio channels)
 - [docs/security-model.md](docs/security-model.md) — Microphone consent UX, runaway-audio & caption-injection protection, PTY backpressure & SSH isolation
-- [docs/av-sync-and-sdl3.md](docs/av-sync-and-sdl3.md) — Synchronizing `BEL2` (`ESC _ A`) with Kitty Graphics (`ESC _ G`) + `SDL_AUDIO_DRIVER=kitty` blueprint
+- [docs/av-sync-and-sdl3.md](docs/av-sync-and-sdl3.md) — Synchronizing `BEL2` (`ESC _ A`) with Kitty Graphics (`ESC _ G`) + `SDL_AUDIO_DRIVER=bel2` blueprint
 - [docs/wire-examples.md](docs/wire-examples.md) — Annotated wire traces for playback, SFX caching, full-duplex voice, subtitles, multi-channel, and POSIX SHM
 - [zig/](zig/) — Pure-Zig 3-layer engine (`proto.zig`, `pipeline.zig`, `opus.zig`, `audio_macos.zig`) + **`bel2-run`** PTY proxy for unmodified terminals
 - [examples/bel2_demo.py](examples/bel2_demo.py) — Live stereo chord, pan sweep, cached SFX, subtitle, and DAC clock demo

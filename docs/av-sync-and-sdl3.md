@@ -1,6 +1,6 @@
-# A/V Synchronization & `SDL_AUDIO_DRIVER=kitty` Blueprint
+# A/V Synchronization & `SDL_AUDIO_DRIVER=bel2` Blueprint
 
-This document describes how media players (`ffplay`), emulators (`MAME`), and `sdl-kitty` synchronize `ESC _ A` audio with `ESC _ G` Kitty Graphics video frames — both locally and over SSH.
+This document describes how media players (`ffplay`), emulators (`MAME`), and `sdl-kitty` synchronize `BEL2` (`ESC _ A`) audio with `ESC _ G` Kitty Graphics video frames — both locally and over SSH.
 
 ---
 
@@ -23,18 +23,18 @@ Just like native desktop media players, **the terminal's hardware audio DAC cloc
 
 ---
 
-## 2. `SDL_AUDIO_DRIVER=kitty` Implementation Map (for `sdl-kitty`)
+## 2. `SDL_AUDIO_DRIVER=bel2` Implementation Map (for `sdl-kitty`)
 
-Integrating into SDL3 requires **~250 lines of C** under `third_party/SDL/src/audio/kitty/` (mirroring `src/video/kitty/`):
+Integrating into SDL3 requires **~250 lines of C** under `third_party/SDL/src/audio/bel2/` (paired cleanly with `src/video/kitty/`):
 
 | SDL3 Audio Callback | `ESC _ A` Action |
 |---|---|
-| `KITTYAUDIO_DetectDevices` | Probe `ESC _ A a=q,i=1 ST + CSI c` once; register `"Kitty Terminal Output"` (and `"Kitty Terminal Mic"` if `d=` includes `capture`). |
-| `KITTYAUDIO_OpenDevice` (playback) | Negotiate `t=s` SHM ring (if local) or `t=d,f=opus` (if SSH or SHM unavailable); send `a=o,i=<id>,d=out,...`. |
-| `KITTYAUDIO_PlayDevice` | **SHM:** memcpy into SPSC ring + atomic `write_pos` store (0 PTY bytes). **Inline:** encode 20 ms Opus packet via `libopus` (or raw `s16le` fallback) → submit to `KITTY_AsyncWriter` (`a=w,...,q=2`). |
-| `KITTYAUDIO_OpenDevice` (capture) | Send `a=o,i=<id>,d=in` (or upgrade to `d=duplex` if playback stream is active on same pane for AEC!), await user consent `OK` / `EPERM`. |
-| `KITTYAUDIO_RecordDevice` | Drain decoded PCM frames pushed by `SDL_kittyevents.c` when `ESC _ A a=r ... ST` arrives on `stdin`; periodically send `a=b,i=<id>,W=8,q=2` to replenish credits. |
-| `KITTYAUDIO_CloseDevice` | Send `a=c,i=<id>,q=2` + unmap SHM. |
+| `BEL2AUDIO_DetectDevices` | Probe `ESC _ A a=q,i=1 ST + CSI c` once (or honor `SDL_AUDIO_DRIVER=bel2`); register `"BEL2 Terminal Output"` (and `"BEL2 Terminal Mic"` if `d=` includes `capture`). |
+| `BEL2AUDIO_OpenDevice` (playback) | Negotiate `t=s` SHM ring (if local) or `t=d,f=opus` via `dlopen("libopus")` (or `s16le` fallback); send `a=o,i=<id>,d=out,...`. |
+| `BEL2AUDIO_PlayDevice` | **SHM:** memcpy into SPSC ring + atomic `write_pos` store (0 PTY bytes). **Inline:** encode 20 ms Opus packet via `libopus` (or raw `s16le` fallback) → submit via shared atomic PTY writer (`a=w,...,q=2`). |
+| `BEL2AUDIO_OpenDevice` (capture) | Send `a=o,i=<id>,d=in` (or upgrade to `d=duplex` if playback stream is active on same pane for AEC!), await user consent `OK` / `EPERM`. |
+| `BEL2AUDIO_RecordDevice` | Drain decoded PCM frames when `ESC _ A a=r ... ST` arrives on `stdin`; periodically send `a=b,i=<id>,W=8,q=2` to replenish credits. |
+| `BEL2AUDIO_CloseDevice` | Send `a=c,i=<id>,q=2` + unmap SHM. |
 
-### Shared PTY Mutex & Async Writer
-Because both `SDL_VIDEO_DRIVER=kitty` (`ESC _ G`) and `SDL_AUDIO_DRIVER=kitty` (`ESC _ A`) write to the same PTY `fd`, both MUST submit atomic complete APC frames through a single mutex-guarded PTY writer — ensuring an `ESC _ A` audio packet is **never interleaved mid-chunk inside an `ESC _ G` graphics APC**.
+### Shared PTY Mutex & Atomic APC Writer
+Because both `SDL_VIDEO_DRIVER=kitty` (`ESC _ G`) and `SDL_AUDIO_DRIVER=bel2` (`ESC _ A`) write to the same PTY `fd`, both MUST submit atomic complete APC frames through a single mutex-guarded PTY writer — ensuring an `ESC _ A` audio packet is **never interleaved mid-chunk inside an `ESC _ G` graphics APC**.
