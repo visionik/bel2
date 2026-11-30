@@ -15,7 +15,7 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHOULD**, **SHO
 6. **Strict security & PTY safety:** explicit user consent for capture, visible live mic indicators, zero PTY deadlock under backpressure, and immediate keyboard preemption (`Ctrl+C`).
 
 ### 1.2 Non-Goals
-- Multi-track DAW routing, MIDI sequencing, or surround 7.1 spatialization (v1 covers mono `c=1` and stereo `c=2`).
+- Full DAW plugin hosting, MIDI sequencing, or lossless studio clock word-sync.
 - Video transport (handled by `ESC _ G`).
 - Silently playing audio or capturing microphone input without terminal policy control.
 
@@ -95,7 +95,8 @@ Term -> Client:  ESC _ A i=1,v=1,d=play+capture,f=opus+s16le+f32le,r=48000,c=2,t
 | `d` | `+`-list | Supported directions: `play`, `capture`, `duplex` |
 | `f` | `+`-list | Supported formats: `opus`, `s16le`, `f32le` (and optionally `ogg`, `wav` for `a=t` clips) |
 | `r` | `+`-list | Preferred/supported sample rates in Hz (e.g. `48000` or `48000+44100+24000+16000`) |
-| `c` | uint | Max channels (`1` or `2`) |
+| `c` | uint | Max channels supported (`2` mandatory baseline; `6`/`8`/up to `255` OPTIONAL for multi-channel hosts) |
+| `y` | `+`-list | Optional supported channel layouts (e.g. `mono+stereo+quad+5.1+7.1+foa+discrete`; omitted = `mono+stereo`) |
 | `t` | `+`-list | Supported transports: `d` (direct inline), `s` (POSIX SHM ring), `f` (file path for `a=t`) |
 | `E` | `+`-list | Supported capture DSP features: `aec` (echo cancel), `ns` (noise suppress), `agc` (auto gain), `vad` (voice activity) |
 | `s` | `0`\|`1` | `1` if terminal supports timed subtitle / live caption overlay (`a=s`) |
@@ -116,6 +117,27 @@ Term -> Client:  ESC _ A i=1,v=1,d=play+capture,f=opus+s16le+f32le,r=48000,c=2,t
 - **Opus DTX (Discontinuous Transmission):** During silence, senders MAY omit `a=w` / `a=r` frames or send 1–2 byte DTX comfort-noise frames; receivers **MUST** advance the stream clock smoothly using sequence numbers (`n=`) and/or PTS (`T=`).
 - **Hard-clip protection:** Terminals **MUST** soft-limit or clamp summed mixed samples to `[-1.0, +1.0]` before handing buffers to the OS audio output device.
 
+### 5.1 Optional Multi-Channel Audio & Layouts (`c=`, `y=`)
+
+Terminals **MUST** support mono (`c=1`) and stereo (`c=2`). Multi-channel playback and capture (`c=3..8` standard layouts, or `c=1..255` with `y=discrete`) are **OPTIONAL** and advertised in `a=q` via `c=` and `y=`.
+
+| `y=` Layout | Channels (`c=`) | Channel Order |
+|---|---|---|
+| `mono` | `1` | `C` |
+| `stereo` | `2` | `FL, FR` |
+| `quad` | `4` | `FL, FR, BL, BR` |
+| `5.1` | `6` | `FL, FR, FC, LFE, BL, BR` (SMPTE / Vorbis mapped per RFC 7845 Family 1) |
+| `7.1` | `8` | `FL, FR, FC, LFE, BL, BR, SL, SR` (SMPTE / RFC 7845 Family 1) |
+| `foa` | `4` | First-Order Ambisonics (ACN channel order, SN3D normalization — RFC 8486) |
+| `discrete` | `1..255` | Unmapped discrete channels (multi-input interfaces / DAWs, typically over `t=s` SHM) |
+
+- **Opus multi-channel encoding:** For `f=opus` with `c > 2`, frames **MUST** use RFC 7845 Opus Multistream packets matching the standard channel mapping family for `y=` (Family 1 for `quad`/`5.1`/`7.1`, Family 2 for `foa`, Family 255 for `discrete`).
+- **Graceful stereo fallback:** If a client opens `a=o,c=6,y=5.1` on a stereo-only (`c=2`) terminal, the terminal **MAY** either:
+  1. Negotiate down by replying `OK` with `c=2,y=stereo` (signaling the client to downmix *before* encoding — saving SSH bandwidth), **OR**
+  2. Accept `c=6,y=5.1` and downmix/binauralize locally on the host audio device, **OR**
+  3. Reject with `ENOTSUP:max channels is 2`.
+- **Stereo pan (`P=`):** Applies to mono/stereo (`c <= 2`); ignored for multi-channel (`c > 2`).
+
 ---
 
 ## 6. Stream Lifecycle & Commands
@@ -134,7 +156,8 @@ ESC _ A a=o,i=10,d=out,f=opus,r=48000,c=2,l=40,g=1.0,R=game,t=d ESC \
 | `d` | `out` | `out` (1-way playback), `in` (1-way mic capture), `duplex` (synchronized 2-way playback + capture sharing AEC reference) |
 | `f` | `s16le` | Codec format (`opus`, `s16le`, `f32le`) |
 | `r` | `48000` | Sample rate in Hz (`16000`, `24000`, `44100`, `48000`; Opus always decodes at `48000` or requested rate) |
-| `c` | `2` (out) / `1` (in) | Channel count (`1` = mono, `2` = stereo) |
+| `c` | `2` (out) / `1` (in) | Channel count (`1` or `2` mandatory; `3..8` or `1..255` OPTIONAL — Section 5.1) |
+| `y` | inferred from `c` | Optional channel layout: `mono`, `stereo`, `quad`, `5.1`, `7.1`, `foa`, `discrete` |
 | `t` | `d` | Transport: `d` (direct inline base64), `s` (POSIX SHM ring buffer — Section 8) |
 | `l` | `40` | Target jitter-buffer playout latency in milliseconds (`10..500`) |
 | `g` | `1.0` | Linear gain multiplier (`0.0..1.0`; terminals **MUST** clamp > `1.0` to `1.0`) |
@@ -315,10 +338,10 @@ typedef struct {
     uint32_t version;      /* 1 */
     uint32_t format;       /* 1 = s16le, 2 = f32le */
     uint32_t sample_rate;  /* e.g. 48000 */
-    uint32_t channels;     /* 1 or 2 */
+    uint32_t channels;     /* 1..255 (1-2 mandatory, 3+ optional) */
     uint32_t ring_bytes;   /* Power of 2, bytes of audio data after header */
     uint32_t flags;        /* bit 0 = flush_req, bit 1 = paused, bit 2 = closed */
-    uint32_t reserved0;
+    uint32_t channel_layout; /* 0=default, 1=mono, 2=stereo, 3=quad, 4=5.1, 5=7.1, 6=foa, 7=discrete */
     /* --- Cache line 2 (producer-owned) --- */
     uint64_t write_pos;    /* Monotonic byte offset written by producer (atomic release) */
     uint64_t write_pts_us; /* PTS corresponding to write_pos */

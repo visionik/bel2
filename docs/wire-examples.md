@@ -111,3 +111,20 @@ C -> T: \x1b_Aa=s,i=20,n=5,T=0,D=3500,F=1,l=en,k=assistant,q=2;QWxsIDggS2l0dHkgQ
 # Explicitly clear cue n=5 early (empty payload)
 C -> T: \x1b_Aa=s,i=20,n=5,q=2\x1b\\
 ```
+
+---
+
+## 7. Optional Multi-Channel Audio (`5.1` Surround + Stereo Fallback)
+
+```text
+# Terminal advertises up to 8 channels (5.1 + 7.1 + First-Order Ambisonics)
+T -> C: \x1b_Ai=1,v=1,d=play,f=opus+s16le+f32le,r=48000,c=8,y=mono+stereo+quad+5.1+7.1+foa,t=d+s,s=1;OK\x1b\\
+
+# Open 5.1 surround Opus Multistream (RFC 7845 Family 1) over SSH (~44 KB/s)
+C -> T: \x1b_Aa=o,i=30,d=out,f=opus,r=48000,c=6,y=5.1,l=60,R=media,t=d\x1b\\
+T -> C: \x1b_Ai=30,r=48000,c=6,y=5.1;OK\x1b\\
+
+# Example of graceful stereo negotiation on a 2-channel laptop terminal:
+# T -> C: \x1b_Ai=30,r=48000,c=2,y=stereo;OK\x1b\\
+# (Client downmixes to stereo before Opus encoding to save SSH bandwidth!)
+```

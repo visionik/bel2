@@ -96,6 +96,26 @@ class TapProtoTests(unittest.TestCase):
         m3 = tap.decode_message(clr)
         self.assertEqual(m3.payload, b"")
 
+    def test_optional_multichannel_layouts(self) -> None:
+        msg51 = tap.decode_message(tap.encode_open(30, "out", "opus", 48000, 6, layout="5.1", latency_ms=60))
+        self.assertEqual(msg51.keys["c"], "6")
+        self.assertEqual(msg51.keys["y"], "5.1")
+
+        msg71 = tap.decode_message(tap.encode_open(31, "out", "f32le", 48000, 8, layout="7.1", transport="s"))
+        self.assertEqual(msg71.keys["c"], "8")
+        self.assertEqual(msg71.keys["y"], "7.1")
+        self.assertEqual(msg71.keys["t"], "s")
+
+        msg_foa = tap.decode_message(tap.encode_open(32, "out", "opus", 48000, 4, layout="foa"))
+        self.assertEqual(msg_foa.keys["y"], "foa")
+
+        msg_disc = tap.decode_message(tap.encode_open(33, "in", "s16le", 48000, 16, layout="discrete", transport="s"))
+        self.assertEqual(msg_disc.keys["c"], "16")
+        self.assertEqual(msg_disc.keys["y"], "discrete")
+
+        with self.assertRaises(ValueError):
+            tap.encode_open(34, "out", "opus", 48000, 2, layout="5.1")  # mismatched channel count
+
     def test_c99_reference_header_compiles_and_matches_python(self) -> None:
         c_src = r'''
 #include <assert.h>
@@ -124,6 +144,10 @@ int main(void) {
     n = tap_format_subtitle(buf, sizeof(buf), 10, 1, 1200000ULL, 2800, true, "en", "Hello!", true);
     assert(n > 0);
     assert(strcmp(buf, "\033_Aa=s,i=10,n=1,T=1200000,D=2800,F=1,l=en,q=2;SGVsbG8h\033\\") == 0);
+
+    n = tap_format_open_ex(buf, sizeof(buf), 30, TAP_DIR_OUT, TAP_FMT_OPUS, 48000, 6, TAP_LAYOUT_5_1, 60);
+    assert(n > 0);
+    assert(strcmp(buf, "\033_Aa=o,i=30,d=out,f=opus,r=48000,c=6,y=5.1,l=60\033\\") == 0);
 
     n = tap_format_subtitle(buf, sizeof(buf), 10, 1, 0ULL, 0, true, NULL, "", true);
     assert(n > 0);

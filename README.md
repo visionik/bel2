@@ -94,7 +94,8 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 |---|---|---:|---:|---:|
 | Voice AI / Dictation (24 kbps mono) | `opus` | 60 B | ~108 B | **5.4 KB/s** (0 KB/s in silence w/ DTX) |
 | MAME / `ffplay` Stereo (96 kbps) | `opus` | 240 B | ~348 B | **17.4 KB/s** (<1% of 1080p video) |
-| Local Uncompressed 48 kHz Stereo | `s16le` (`t=s` SHM) | 3,840 B | **0 B** (ring buffer) | **0 KB/s PTY** (<5 ms latency) |
+| 5.1 Surround Media (256 kbps, optional) | `opus` (`c=6,y=5.1`) | 640 B | ~885 B | **44.3 KB/s** (RFC 7845 multistream) |
+| Local Uncompressed 48 kHz Stereo/7.1 | `s16le` (`t=s` SHM) | 3.8–15.4 KB | **0 B** (ring buffer) | **0 KB/s PTY** (<5 ms latency) |
 | Uncompressed 48 kHz Stereo Inline | `s16le` (`t=d`) | 3,840 B | ~5,150 B | 257 KB/s (2 chunks) |
 
 ## Repository Layout

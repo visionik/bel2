@@ -11,6 +11,8 @@ DEFAULT_CHUNK_B64 = 4096
 VALID_ACTIONS = frozenset({"q", "o", "w", "r", "s", "t", "u", "p", "x", "k", "b", "c"})
 VALID_DIRECTIONS = frozenset({"out", "in", "duplex"})
 VALID_FORMATS = frozenset({"s16le", "f32le", "opus"})
+VALID_LAYOUTS = frozenset({"mono", "stereo", "quad", "5.1", "7.1", "foa", "discrete"})
+LAYOUT_CHANNELS = {"mono": 1, "stereo": 2, "quad": 4, "5.1": 6, "7.1": 8, "foa": 4}
 MAX_CAPTURE_CREDITS = 64
 
 
@@ -50,6 +52,48 @@ def encode_message(keys: Dict[str, object], payload: bytes = b"") -> bytes:
         b64 = base64.b64encode(payload)
         return APC_PREFIX + ctrl + b";" + b64 + ST
     return APC_PREFIX + ctrl + ST
+
+
+def encode_open(
+    stream_id: int,
+    direction: str = "out",
+    fmt: str = "opus",
+    sample_rate: int = 48000,
+    channels: int = 2,
+    layout: Optional[str] = None,
+    latency_ms: int = 40,
+    transport: str = "d",
+    extra: Optional[Dict[str, object]] = None,
+) -> bytes:
+    """Encode an a=o open-stream message (supports optional multi-channel c=/y=)."""
+    if direction not in VALID_DIRECTIONS:
+        raise ValueError(f"Invalid direction: {direction!r}")
+    if fmt not in VALID_FORMATS:
+        raise ValueError(f"Invalid format: {fmt!r}")
+    if not (1 <= channels <= 255):
+        raise ValueError(f"Channel count out of range (1..255): {channels}")
+    if layout is not None:
+        if layout not in VALID_LAYOUTS:
+            raise ValueError(f"Invalid layout: {layout!r}")
+        expected = LAYOUT_CHANNELS.get(layout)
+        if expected is not None and channels != expected:
+            raise ValueError(f"Layout {layout!r} requires {expected} channels, got {channels}")
+    keys: Dict[str, object] = {
+        "a": "o",
+        "i": stream_id,
+        "d": direction,
+        "f": fmt,
+        "r": sample_rate,
+        "c": channels,
+    }
+    if layout is not None:
+        keys["y"] = layout
+    keys["l"] = latency_ms
+    if transport != "d":
+        keys["t"] = transport
+    if extra:
+        keys.update(extra)
+    return encode_message(keys)
 
 
 def encode_subtitle(

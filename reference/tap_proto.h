@@ -29,6 +29,17 @@ typedef enum {
     TAP_DIR_DUPLEX = 3
 } tap_direction_t;
 
+typedef enum {
+    TAP_LAYOUT_DEFAULT  = 0,
+    TAP_LAYOUT_MONO     = 1,
+    TAP_LAYOUT_STEREO   = 2,
+    TAP_LAYOUT_QUAD     = 3,
+    TAP_LAYOUT_5_1      = 4,
+    TAP_LAYOUT_7_1      = 5,
+    TAP_LAYOUT_FOA      = 6,
+    TAP_LAYOUT_DISCRETE = 7
+} tap_layout_t;
+
 /* 3 x 64-byte cache-line-aligned lock-free SPSC SHM ring header (Section 8.1) */
 typedef struct {
     uint32_t magic;
@@ -38,7 +49,7 @@ typedef struct {
     uint32_t channels;
     uint32_t ring_bytes;
     uint32_t flags;
-    uint32_t reserved0;
+    uint32_t channel_layout;
     uint64_t pad0[4];
 
     uint64_t write_pos;
@@ -93,15 +104,43 @@ static inline int tap_format_probe(char *out, size_t cap, uint32_t id)
     return snprintf(out, cap, "\033_Aa=q,i=%u\033\\\033[c", (unsigned)id);
 }
 
+static inline const char *tap_layout_name(tap_layout_t layout)
+{
+    switch (layout) {
+    case TAP_LAYOUT_MONO:     return "mono";
+    case TAP_LAYOUT_STEREO:   return "stereo";
+    case TAP_LAYOUT_QUAD:     return "quad";
+    case TAP_LAYOUT_5_1:      return "5.1";
+    case TAP_LAYOUT_7_1:      return "7.1";
+    case TAP_LAYOUT_FOA:      return "foa";
+    case TAP_LAYOUT_DISCRETE: return "discrete";
+    default:                  return NULL;
+    }
+}
+
+static inline int tap_format_open_ex(char *out, size_t cap,
+                                     uint32_t id, tap_direction_t dir, tap_format_t fmt,
+                                     uint32_t sample_rate, uint32_t channels,
+                                     tap_layout_t layout, uint32_t latency_ms)
+{
+    const char *ds = (dir == TAP_DIR_IN) ? "in" : (dir == TAP_DIR_DUPLEX ? "duplex" : "out");
+    const char *fs = (fmt == TAP_FMT_OPUS) ? "opus" : (fmt == TAP_FMT_F32LE ? "f32le" : "s16le");
+    const char *ys = tap_layout_name(layout);
+    if (ys) {
+        return snprintf(out, cap, "\033_Aa=o,i=%u,d=%s,f=%s,r=%u,c=%u,y=%s,l=%u\033\\",
+                        (unsigned)id, ds, fs, (unsigned)sample_rate,
+                        (unsigned)channels, ys, (unsigned)latency_ms);
+    }
+    return snprintf(out, cap, "\033_Aa=o,i=%u,d=%s,f=%s,r=%u,c=%u,l=%u\033\\",
+                    (unsigned)id, ds, fs, (unsigned)sample_rate,
+                    (unsigned)channels, (unsigned)latency_ms);
+}
+
 static inline int tap_format_open(char *out, size_t cap,
                                   uint32_t id, tap_direction_t dir, tap_format_t fmt,
                                   uint32_t sample_rate, uint32_t channels, uint32_t latency_ms)
 {
-    const char *ds = (dir == TAP_DIR_IN) ? "in" : (dir == TAP_DIR_DUPLEX ? "duplex" : "out");
-    const char *fs = (fmt == TAP_FMT_OPUS) ? "opus" : (fmt == TAP_FMT_F32LE ? "f32le" : "s16le");
-    return snprintf(out, cap, "\033_Aa=o,i=%u,d=%s,f=%s,r=%u,c=%u,l=%u\033\\",
-                    (unsigned)id, ds, fs, (unsigned)sample_rate,
-                    (unsigned)channels, (unsigned)latency_ms);
+    return tap_format_open_ex(out, cap, id, dir, fmt, sample_rate, channels, TAP_LAYOUT_DEFAULT, latency_ms);
 }
 
 static inline int tap_format_write_frame(char *out, size_t cap,
