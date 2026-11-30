@@ -9,10 +9,12 @@
 
 pub const proto = @import("proto.zig");
 pub const opus = @import("opus.zig");
+pub const shm = @import("shm.zig");
 pub const pipeline = @import("pipeline.zig");
 pub const audio = @import("audio.zig");
 
 test {
     _ = proto;
+    _ = shm;
     _ = pipeline;
 }

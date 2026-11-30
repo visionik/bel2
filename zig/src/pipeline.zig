@@ -10,6 +10,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const proto = @import("proto.zig");
 const opus = @import("opus.zig");
+const shm = @import("shm.zig");
 
 pub const device_sample_rate: u32 = 48000;
 pub const max_streams: usize = 16;
@@ -148,6 +149,7 @@ pub const PlaybackStream = struct {
     base_pts_us: std.atomic.Value(u64) = .init(0),
     has_base_pts: std.atomic.Value(bool) = .init(false),
     ring: StereoRing = .{},
+    shm_ring: ?shm.ShmRing = null,
     opus_dec: ?opus.Decoder = null,
 
     pub fn setGain(self: *PlaybackStream, g: f32) void {
@@ -173,7 +175,7 @@ pub const PlaybackStream = struct {
     }
 
     pub fn bufferedMs(self: *const PlaybackStream) u32 {
-        const frames = self.ring.bufferedFrames();
+        const frames = if (self.shm_ring) |*sr| sr.bufferedFrames() else self.ring.bufferedFrames();
         return @intCast((frames * 1000) / device_sample_rate);
     }
 
@@ -182,6 +184,10 @@ pub const PlaybackStream = struct {
         if (self.opus_dec) |*dec| {
             dec.deinit();
             self.opus_dec = null;
+        }
+        if (self.shm_ring) |*sr| {
+            sr.close();
+            self.shm_ring = null;
         }
         self.ring.clear();
     }
@@ -289,6 +295,37 @@ pub const MixerEngine = struct {
         return error.TooManyStreams;
     }
 
+    pub fn openShmStream(self: *MixerEngine, stream_id: u32, shm_path: []const u8) !*PlaybackStream {
+        var sr = try shm.ShmRing.openAndUnlink(shm_path);
+        errdefer sr.close();
+
+        if (self.findStream(stream_id)) |existing| {
+            existing.close();
+        }
+        for (&self.streams) |*s| {
+            if (!s.active.load(.acquire)) {
+                s.stream_id = stream_id;
+                s.format = if (sr.format == shm.fmt_f32le) .f32le else .s16le;
+                s.sample_rate = sr.sample_rate;
+                s.channels = sr.channels;
+                s.layout = if (sr.channels == 1) .mono else .stereo;
+                s.setGain(1.0);
+                s.setPan(0.0);
+                s.paused.store(false, .release);
+                s.muted.store(false, .release);
+                s.played_frames.store(0, .release);
+                s.base_pts_us.store(0, .release);
+                s.has_base_pts.store(false, .release);
+                s.ring.clear();
+                s.opus_dec = null;
+                s.shm_ring = sr;
+                s.active.store(true, .release);
+                return s;
+            }
+        }
+        return error.TooManyStreams;
+    }
+
     pub fn closeStream(self: *MixerEngine, stream_id: u32) void {
         if (self.findStream(stream_id)) |s| s.close();
     }
@@ -298,7 +335,9 @@ pub const MixerEngine = struct {
     }
 
     pub fn flushStream(self: *MixerEngine, stream_id: u32) void {
-        if (self.findStream(stream_id)) |s| s.ring.clear();
+        if (self.findStream(stream_id)) |s| {
+            if (s.shm_ring) |*sr| sr.clear() else s.ring.clear();
+        }
     }
 
     pub fn clockStats(self: *MixerEngine, stream_id: u32) ?ClockStats {
@@ -469,7 +508,10 @@ pub const MixerEngine = struct {
             const pan = s.getPan();
             const gl = g * (if (pan > 0.0) (1.0 - pan) else 1.0);
             const gr = g * (if (pan < 0.0) (1.0 + pan) else 1.0);
-            const got = s.ring.pullAdd(out_stereo, gl, gr);
+            const got = if (s.shm_ring) |*sr|
+                sr.pullStereoAdd(out_stereo, gl, gr)
+            else
+                s.ring.pullAdd(out_stereo, gl, gr);
             if (got > 0) {
                 _ = s.played_frames.fetchAdd(got, .release);
             }
@@ -478,6 +520,171 @@ pub const MixerEngine = struct {
         for (out_stereo) |*sample| {
             const scaled = sample.* * master;
             sample.* = if (self.enable_limiter) softLimit(scaled) else scaled;
+        }
+    }
+};
+
+/// Lock-free Single-Producer Single-Consumer mono f32 capture ring (Mic RT callback -> PTY thread).
+pub const CaptureRing = struct {
+    buf: [ring_capacity_frames]f32 = @splat(0),
+    write_pos: std.atomic.Value(u64) = .init(0),
+    read_pos: std.atomic.Value(u64) = .init(0),
+    overruns: std.atomic.Value(u32) = .init(0),
+
+    const mask: u64 = ring_capacity_frames - 1;
+
+    pub fn clear(self: *CaptureRing) void {
+        const w = self.write_pos.load(.acquire);
+        self.read_pos.store(w, .release);
+    }
+
+    pub fn bufferedFrames(self: *const CaptureRing) usize {
+        const w = self.write_pos.load(.acquire);
+        const r = self.read_pos.load(.acquire);
+        return @intCast(@min(@as(u64, ring_capacity_frames), w -| r));
+    }
+
+    /// Push captured mono f32 samples from OS mic RT callback (wait-free, drop-newest on full).
+    pub fn push(self: *CaptureRing, samples: []const f32) usize {
+        if (samples.len == 0) return 0;
+        const w = self.write_pos.load(.monotonic);
+        const r = self.read_pos.load(.acquire);
+        const avail = ring_capacity_frames - @min(ring_capacity_frames, @as(usize, @intCast(w -| r)));
+        const to_write = @min(samples.len, avail);
+        if (to_write < samples.len) {
+            _ = self.overruns.fetchAdd(1, .monotonic);
+        }
+        for (0..to_write) |i| {
+            self.buf[@intCast((w + i) & mask)] = samples[i];
+        }
+        self.write_pos.store(w + to_write, .release);
+        return to_write;
+    }
+
+    /// Pop exactly `dst.len` samples if available; returns true if a full frame was popped.
+    pub fn popExact(self: *CaptureRing, dst: []f32) bool {
+        const r = self.read_pos.load(.monotonic);
+        const w = self.write_pos.load(.acquire);
+        if (w -| r < dst.len) return false;
+        for (0..dst.len) |i| {
+            dst[i] = self.buf[@intCast((r + i) & mask)];
+        }
+        self.read_pos.store(r + dst.len, .release);
+        return true;
+    }
+
+    /// Drop `n` oldest samples (used when W= capture credits hit 0 — Threat T4).
+    pub fn dropOldest(self: *CaptureRing, n: usize) void {
+        const r = self.read_pos.load(.monotonic);
+        const w = self.write_pos.load(.acquire);
+        const skip: u64 = @min(@as(u64, n), w -| r);
+        self.read_pos.store(r + skip, .release);
+    }
+};
+
+/// Compute RMS meter level (0..100) and simple energy VAD for a captured frame.
+pub fn computeRmsAndVad(samples: []const f32) struct { level: u8, vad: bool } {
+    if (samples.len == 0) return .{ .level = 0, .vad = false };
+    var sum_sq: f64 = 0.0;
+    for (samples) |s| sum_sq += @as(f64, s) * @as(f64, s);
+    const rms = @sqrt(sum_sq / @as(f64, @floatFromInt(samples.len)));
+    // Map -60 dBFS..0 dBFS onto 0..100
+    const db = if (rms > 1e-6) 20.0 * std.math.log10(rms) else -60.0;
+    const norm = std.math.clamp((db + 60.0) / 60.0, 0.0, 1.0);
+    const level: u8 = @intFromFloat(@round(norm * 100.0));
+    return .{ .level = level, .vad = rms > 0.012 };
+}
+
+/// Active microphone capture session state (credit-controlled per BEL2 §7).
+pub const CaptureSession = struct {
+    active: bool = false,
+    stream_id: u32 = 0,
+    format: proto.Format = .opus,
+    seq: u32 = 0,
+    credits: u32 = 0,
+    pts_us: u64 = 0,
+    ring: CaptureRing = .{},
+    opus_enc: ?opus.Encoder = null,
+
+    pub fn start(self: *CaptureSession, stream_id: u32, format: proto.Format, initial_credits: u16) !void {
+        self.stop();
+        if (format == .opus) {
+            self.opus_enc = try opus.Encoder.init(device_sample_rate, 1, 24000);
+        }
+        self.stream_id = stream_id;
+        self.format = format;
+        self.seq = 0;
+        self.credits = if (initial_credits == 0) 16 else initial_credits;
+        self.pts_us = 0;
+        self.ring.clear();
+        self.active = true;
+    }
+
+    pub fn stop(self: *CaptureSession) void {
+        self.active = false;
+        if (self.opus_enc) |*enc| {
+            enc.deinit();
+            self.opus_enc = null;
+        }
+        self.ring.clear();
+    }
+
+    pub fn addCredits(self: *CaptureSession, w: u16) void {
+        self.credits = @min(self.credits + w, 256);
+    }
+
+    /// Drain one 20ms (960-frame @ 48 kHz) capture packet if ready.
+    /// Returns formatted `ESC _ A a=r ... ST` bytes (caller frees), or null if not ready/no credits.
+    pub fn pollNextFrame(self: *CaptureSession, alloc: Allocator) !?[]u8 {
+        if (!self.active) return null;
+        const frame_samples: usize = 960; // 20 ms @ 48 kHz
+        if (self.ring.bufferedFrames() < frame_samples) return null;
+
+        // Threat T4: never deadlock PTY stdin when credits hit 0 — drop oldest.
+        if (self.credits == 0) {
+            self.ring.dropOldest(frame_samples);
+            return null;
+        }
+
+        var pcm: [frame_samples]f32 = undefined;
+        if (!self.ring.popExact(&pcm)) return null;
+
+        const stats = computeRmsAndVad(&pcm);
+        self.seq += 1;
+        self.credits -= 1;
+        const frame_pts = self.pts_us;
+        self.pts_us += 20_000;
+
+        if (self.format == .opus) {
+            var enc_buf: [512]u8 = undefined;
+            const n = try self.opus_enc.?.encodeFloat(&pcm, frame_samples, &enc_buf);
+            return try proto.formatCaptureFrame(
+                alloc,
+                self.stream_id,
+                self.seq,
+                frame_pts,
+                .opus,
+                stats.level,
+                stats.vad,
+                enc_buf[0..n],
+            );
+        } else {
+            var s16_buf: [frame_samples * 2]u8 = undefined;
+            for (pcm, 0..) |sample, i| {
+                const clamped = std.math.clamp(sample, -1.0, 1.0);
+                const s: i16 = @intFromFloat(@round(clamped * 32767.0));
+                std.mem.writeInt(i16, s16_buf[i * 2 ..][0..2], s, .little);
+            }
+            return try proto.formatCaptureFrame(
+                alloc,
+                self.stream_id,
+                self.seq,
+                frame_pts,
+                .s16le,
+                stats.level,
+                stats.vad,
+                &s16_buf,
+            );
         }
     }
 };

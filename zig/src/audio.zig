@@ -23,11 +23,37 @@ pub const OutputDevice = struct {
         pub fn stop(_: *@This()) void {}
     } = .{},
 
+    pub fn isRunning(self: *const OutputDevice) bool {
+        return self.impl.running;
+    }
+
     pub fn start(self: *OutputDevice, engine: *pipeline.MixerEngine) !void {
         try self.impl.start(engine);
     }
 
     pub fn stop(self: *OutputDevice) void {
+        self.impl.stop();
+    }
+};
+
+pub const CaptureDevice = struct {
+    impl: if (builtin.os.tag == .macos) macos.CaptureUnit else struct {
+        running: bool = false,
+        pub fn start(_: *@This(), _: *pipeline.CaptureRing) !void {
+            return error.CaptureUnsupported;
+        }
+        pub fn stop(_: *@This()) void {}
+    } = .{},
+
+    pub fn isRunning(self: *const CaptureDevice) bool {
+        return self.impl.running;
+    }
+
+    pub fn start(self: *CaptureDevice, ring: *pipeline.CaptureRing) !void {
+        try self.impl.start(ring);
+    }
+
+    pub fn stop(self: *CaptureDevice) void {
         self.impl.stop();
     }
 };

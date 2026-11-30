@@ -119,10 +119,16 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 ## Try It Today (`bel2-run`) & Run Checks
 
 ```bash
-# Build pure-Zig engine + bel2-run PTY proxy and hear live BEL2 audio in any terminal:
+# Build pure-Zig engine + bel2-run PTY proxy and hear live BEL2 playback + captions:
 make demo
 
-# Run full conformance suite (Python + C99 + Zig Layer 1/2/3 + Opus roundtrip):
+# Try 2-way full-duplex Opus microphone capture (CoreAudio VoiceProcessingIO AEC/NS/AGC + VU meter):
+make demo-duplex
+
+# Wrap any shell or SSH session in BEL2 today:
+./zig/zig-out/bin/bel2-run --allow-mic ssh remote-box
+
+# Run full conformance suite (Python + C99 + Zig Layer 1/2/3 + SHM + Opus roundtrip):
 make check
 ```
 
