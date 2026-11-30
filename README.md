@@ -109,14 +109,20 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 - [docs/security-model.md](docs/security-model.md) — Microphone consent UX, runaway-audio & caption-injection protection, PTY backpressure & SSH isolation
 - [docs/av-sync-and-sdl3.md](docs/av-sync-and-sdl3.md) — Synchronizing `BEL2` (`ESC _ A`) with Kitty Graphics (`ESC _ G`) + `SDL_AUDIO_DRIVER=kitty` blueprint
 - [docs/wire-examples.md](docs/wire-examples.md) — Annotated wire traces for playback, SFX caching, full-duplex voice, subtitles, multi-channel, and POSIX SHM
+- [zig/](zig/) — Pure-Zig 3-layer engine (`proto.zig`, `pipeline.zig`, `opus.zig`, `audio_macos.zig`) + **`bel2-run`** PTY proxy for unmodified terminals
+- [examples/bel2_demo.py](examples/bel2_demo.py) — Live stereo chord, pan sweep, cached SFX, subtitle, and DAC clock demo
 - [reference/bel2.py](reference/bel2.py) — Zero-dependency Python 3 reference encoder/decoder & stream state validator
 - [reference/bel2.h](reference/bel2.h) — Single-header C99 Layer 1 wire encoder/decoder & SHM ring header
 - [reference/bel2_pipeline.h](reference/bel2_pipeline.h) — Single-header C99 Layer 2 codec/downmix/RT-safe bus mixer & Layer 3 audio channel vtable
 - [tests/test_bel2.py](tests/test_bel2.py) — Conformance test suite (Python + compiled `-std=c99 -Wall -Wextra -Werror` C99 tests)
 
-## Run Conformance Checks
+## Try It Today (`bel2-run`) & Run Checks
 
 ```bash
+# Build pure-Zig engine + bel2-run PTY proxy and hear live BEL2 audio in any terminal:
+make demo
+
+# Run full conformance suite (Python + C99 + Zig Layer 1/2/3 + Opus roundtrip):
 make check
 ```
 
