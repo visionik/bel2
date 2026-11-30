@@ -105,11 +105,13 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 ## Repository Layout
 
 - [docs/spec.md](docs/spec.md) — Complete formal RFC-2119 specification (`BEL2 v0.1-draft`)
+- [docs/libghostty-architecture.md](docs/libghostty-architecture.md) — 3-layer implementation blueprint for `libghostty-vt` / Ghostty / Rex (Layer 1 protocol, Layer 2 codecs & optional bus mixer, Layer 3 OS audio channels)
 - [docs/security-model.md](docs/security-model.md) — Microphone consent UX, runaway-audio & caption-injection protection, PTY backpressure & SSH isolation
 - [docs/av-sync-and-sdl3.md](docs/av-sync-and-sdl3.md) — Synchronizing `BEL2` (`ESC _ A`) with Kitty Graphics (`ESC _ G`) + `SDL_AUDIO_DRIVER=kitty` blueprint
 - [docs/wire-examples.md](docs/wire-examples.md) — Annotated wire traces for playback, SFX caching, full-duplex voice, subtitles, multi-channel, and POSIX SHM
 - [reference/bel2.py](reference/bel2.py) — Zero-dependency Python 3 reference encoder/decoder & stream state validator
-- [reference/bel2.h](reference/bel2.h) — Single-header C99 wire encoder/decoder & SHM ring header (ready for `sdl-kitty` & terminal emulators)
+- [reference/bel2.h](reference/bel2.h) — Single-header C99 Layer 1 wire encoder/decoder & SHM ring header
+- [reference/bel2_pipeline.h](reference/bel2_pipeline.h) — Single-header C99 Layer 2 codec/downmix/RT-safe bus mixer & Layer 3 audio channel vtable
 - [tests/test_bel2.py](tests/test_bel2.py) — Conformance test suite (Python + compiled `-std=c99 -Wall -Wextra -Werror` C99 tests)
 
 ## Run Conformance Checks

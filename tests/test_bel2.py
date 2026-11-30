@@ -163,6 +163,83 @@ int main(void) {
             )
             subprocess.run([bin_path], check=True)
 
+    def test_c99_pipeline_mixer_limiter_and_downmix(self) -> None:
+        c_src = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include "bel2_pipeline.h"
+
+typedef struct {
+    float val_l;
+    float val_r;
+} const_src_t;
+
+static size_t pull_const(void *ud, float *out, size_t frames) {
+    const_src_t *s = (const_src_t *)ud;
+    for (size_t i = 0; i < frames; ++i) {
+        out[i * 2u] = s->val_l;
+        out[i * 2u + 1u] = s->val_r;
+    }
+    return frames;
+}
+
+int main(void) {
+    /* 1. ITU-R BS.775 5.1 -> 2.0 downmix */
+    float in_51[6] = {0.2f, 0.4f, 0.5f, 1.0f, 0.1f, 0.3f}; /* LFE ignored */
+    float out_20[2] = {0.0f, 0.0f};
+    bel2_downmix_to_stereo_f32(in_51, 6, BEL2_LAYOUT_5_1, out_20, 1);
+    float expected_l = 0.2f + 0.70710678f * 0.5f + 0.70710678f * 0.1f;
+    float expected_r = 0.4f + 0.70710678f * 0.5f + 0.70710678f * 0.3f;
+    assert(fabsf(out_20[0] - expected_l) < 1e-5f);
+    assert(fabsf(out_20[1] - expected_r) < 1e-5f);
+
+    /* 2. Multi-stream mixer + pan + linear headroom below knee */
+    bel2_mixer_t mix;
+    bel2_mixer_init(&mix);
+    const_src_t s1 = {0.4f, 0.4f};
+    const_src_t s2 = {0.2f, 0.2f};
+    assert(bel2_mixer_attach(&mix, 1, pull_const, &s1, 0.5f, -1.0f) >= 0); /* hard left */
+    assert(bel2_mixer_attach(&mix, 2, pull_const, &s2, 1.0f,  1.0f) >= 0); /* hard right */
+
+    float buf[8];
+    bel2_mixer_render_f32(&mix, buf, 4);
+    assert(fabsf(buf[0] - 0.2f) < 1e-5f);
+    assert(fabsf(buf[1] - 0.2f) < 1e-5f);
+
+    /* 3. Per-pane mute silences everything */
+    mix.master_muted = true;
+    bel2_mixer_render_f32(&mix, buf, 4);
+    assert(buf[0] == 0.0f && buf[1] == 0.0f);
+    mix.master_muted = false;
+
+    /* 4. Ear-safety soft limiter protects against 16 full-scale streams (Threat T3) */
+    bel2_mixer_init(&mix);
+    const_src_t blast = {1.0f, -1.0f};
+    for (uint32_t id = 1; id <= BEL2_MIXER_MAX_STREAMS; ++id) {
+        assert(bel2_mixer_attach(&mix, id, pull_const, &blast, 10.0f, 0.0f) >= 0);
+    }
+    bel2_mixer_render_f32(&mix, buf, 4);
+    assert(buf[0] > 0.85f && buf[0] <= 1.0f);
+    assert(buf[1] < -0.85f && buf[1] >= -1.0f);
+
+    bel2_mixer_detach(&mix, 1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = os.path.join(tmp, "test_pipe.c")
+            bin_path = os.path.join(tmp, "test_pipe")
+            with open(src_path, "w") as f:
+                f.write(c_src)
+            subprocess.run(
+                ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                 "-I", os.path.join(REPO_ROOT, "reference"),
+                 src_path, "-lm", "-o", bin_path],
+                check=True,
+            )
+            subprocess.run([bin_path], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
