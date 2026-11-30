@@ -67,6 +67,35 @@ class TapProtoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tap.decode_message(b"\x1b_A\x1b\\")
 
+    def test_subtitles_interim_final_and_clear(self) -> None:
+        # Interim UTF-8 live caption
+        interim = tap.encode_subtitle(
+            stream_id=20, text="Checking…", cue_id=5, pts_us=0, duration_ms=0,
+            final=False, lang="en", speaker="assistant",
+        )
+        m1 = tap.decode_message(interim)
+        self.assertEqual(m1.action, "s")
+        self.assertEqual(m1.keys["F"], "0")
+        self.assertEqual(m1.keys["l"], "en")
+        self.assertEqual(m1.keys["k"], "assistant")
+        self.assertEqual(m1.payload.decode("utf-8"), "Checking…")
+
+        # Final synced caption with same cue_id=5
+        final = tap.encode_subtitle(
+            stream_id=20, text="All 8 tests passed!\nReady to ship.",
+            cue_id=5, pts_us=1200000, duration_ms=3500, final=True, lang="en",
+        )
+        m2 = tap.decode_message(final)
+        self.assertEqual(m2.keys["F"], "1")
+        self.assertEqual(m2.keys["T"], "1200000")
+        self.assertEqual(m2.keys["D"], "3500")
+        self.assertEqual(m2.payload.decode("utf-8"), "All 8 tests passed!\nReady to ship.")
+
+        # Empty payload clears cue_id=5
+        clr = tap.encode_subtitle(stream_id=20, text="", cue_id=5)
+        m3 = tap.decode_message(clr)
+        self.assertEqual(m3.payload, b"")
+
     def test_c99_reference_header_compiles_and_matches_python(self) -> None:
         c_src = r'''
 #include <assert.h>
@@ -91,6 +120,14 @@ int main(void) {
     n = tap_format_credits(buf, sizeof(buf), 20, 8);
     assert(n > 0);
     assert(strcmp(buf, "\033_Aa=b,i=20,W=8,q=2\033\\") == 0);
+
+    n = tap_format_subtitle(buf, sizeof(buf), 10, 1, 1200000ULL, 2800, true, "en", "Hello!", true);
+    assert(n > 0);
+    assert(strcmp(buf, "\033_Aa=s,i=10,n=1,T=1200000,D=2800,F=1,l=en,q=2;SGVsbG8h\033\\") == 0);
+
+    n = tap_format_subtitle(buf, sizeof(buf), 10, 1, 0ULL, 0, true, NULL, "", true);
+    assert(n > 0);
+    assert(strcmp(buf, "\033_Aa=s,i=10,n=1,T=0,D=0,F=1,q=2\033\\") == 0);
     return 0;
 }
 '''

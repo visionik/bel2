@@ -144,6 +144,53 @@ static inline int tap_format_credits(char *out, size_t cap, uint32_t id, uint32_
     return snprintf(out, cap, "\033_Aa=b,i=%u,W=%u,q=2\033\\", (unsigned)id, (unsigned)add_frames);
 }
 
+static inline int tap_format_subtitle(char *out, size_t cap,
+                                      uint32_t id, uint32_t cue_id,
+                                      uint64_t pts_us, uint32_t dur_ms,
+                                      bool is_final, const char *lang,
+                                      const char *utf8_text, bool quiet)
+{
+    int hlen;
+    if (lang && lang[0]) {
+        hlen = snprintf(out, cap, "\033_Aa=s,i=%u,n=%u,T=%llu,D=%u,F=%d,l=%s%s",
+                        (unsigned)id, (unsigned)cue_id, (unsigned long long)pts_us,
+                        (unsigned)dur_ms, is_final ? 1 : 0, lang,
+                        quiet ? ",q=2" : "");
+    } else {
+        hlen = snprintf(out, cap, "\033_Aa=s,i=%u,n=%u,T=%llu,D=%u,F=%d%s",
+                        (unsigned)id, (unsigned)cue_id, (unsigned long long)pts_us,
+                        (unsigned)dur_ms, is_final ? 1 : 0,
+                        quiet ? ",q=2" : "");
+    }
+    if (hlen <= 0 || (size_t)hlen >= cap) {
+        return -1;
+    }
+    const size_t tlen = (utf8_text && utf8_text[0]) ? strlen(utf8_text) : 0u;
+    if (tlen == 0u) {
+        if ((size_t)hlen + 3u > cap) {
+            return -1;
+        }
+        out[hlen] = '\033';
+        out[hlen + 1] = '\\';
+        out[hlen + 2] = '\0';
+        return hlen + 2;
+    }
+    const size_t b64_need = tap_b64_encoded_len(tlen);
+    if ((size_t)hlen + 1u + b64_need + 3u > cap) {
+        return -1;
+    }
+    out[hlen] = ';';
+    const size_t enc = tap_b64_encode((const uint8_t *)utf8_text, tlen,
+                                      out + hlen + 1, cap - (size_t)(hlen + 1));
+    if (enc != b64_need) {
+        return -1;
+    }
+    out[(size_t)hlen + 1u + enc] = '\033';
+    out[(size_t)hlen + 1u + enc + 1u] = '\\';
+    out[(size_t)hlen + 1u + enc + 2u] = '\0';
+    return (int)((size_t)hlen + 1u + enc + 2u);
+}
+
 static inline bool tap_is_tap_apc(const uint8_t *buf, size_t len)
 {
     return len >= 5u && buf[0] == 0x1Bu && buf[1] == '_' && buf[2] == 'A' &&

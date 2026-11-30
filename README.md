@@ -80,6 +80,7 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 | `o` | Client → Term | Open stream (`d=out\|in\|duplex`, `f=opus\|s16le\|f32le`, `r=48000`, `c=1\|2`, `t=d\|s`) |
 | `w` | Client → Term | Write playback audio frame (`i=id`, `n=seq`, `T=pts_us`, `m=0\|1`) |
 | `r` | Term → Client | Captured mic frame on `stdin` (`i=id`, `n=seq`, `T=pts_us`, `L=rms_level`, `V=vad`) |
+| `s` | Bidirectional | Timed subtitle / live caption cue (`i=id`, `n=cue_id`, `T=pts_us`, `D=dur_ms`, `F=0\|1`, `l=lang`, `k=speaker`) |
 | `u` | Client → Term | Trigger cached one-shot sound effect (`a=t` uploads once, `a=u` replays in 20 bytes) |
 | `p` | Client → Term | Update live stream controls (pause/resume `S=`, gain `g=`, pan `P=`, mute `M=`) |
 | `x` | Client → Term | Flush queued playback buffer immediately (barge-in / seek / game pause) |

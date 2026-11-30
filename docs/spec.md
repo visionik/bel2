@@ -98,6 +98,7 @@ Term -> Client:  ESC _ A i=1,v=1,d=play+capture,f=opus+s16le+f32le,r=48000,c=2,t
 | `c` | uint | Max channels (`1` or `2`) |
 | `t` | `+`-list | Supported transports: `d` (direct inline), `s` (POSIX SHM ring), `f` (file path for `a=t`) |
 | `E` | `+`-list | Supported capture DSP features: `aec` (echo cancel), `ns` (noise suppress), `agc` (auto gain), `vad` (voice activity) |
+| `s` | `0`\|`1` | `1` if terminal supports timed subtitle / live caption overlay (`a=s`) |
 | `M` | uint | Max single APC byte length accepted by this terminal |
 | `S` | uint | Max cached SFX clip storage bytes per pane (optional) |
 
@@ -224,7 +225,34 @@ Term -> Client:  ESC _ A i=10,T=820400,B=38,U=0,D=0;OK ESC \
 
 - Close one stream or cached clip: `ESC _ A a=c,i=10,q=2 ESC \`
 - Close all streams & clips in this pane: `ESC _ A a=c,d=A,q=2 ESC \`
-- **Automatic cleanup:** When a PTY closes, hangs up (`SIGHUP`), or switches away from an exited child process, the terminal **MUST** immediately stop any active capture streams, release the OS microphone, clear the red mic indicator, and free pane audio resources.
+- **Automatic cleanup:** When a PTY closes, hangs up (`SIGHUP`), or switches away from an exited child process, the terminal **MUST** immediately stop any active capture streams, release the OS microphone, clear the red mic indicator, clear active subtitle cues for that stream, and free pane audio resources.
+
+### 6.8 Timed Subtitles & Live Captions (`a=s`)
+
+Carry UTF-8 subtitle or live caption cues synchronized to an audio stream's PTS clock — supporting movie/media subtitles (`ffplay`), accessibility captions (visible even when the terminal or tab is muted!), streaming AI voice transcripts, and multi-language tracks:
+
+```text
+ESC _ A a=s,i=10,n=42,T=840000,D=3200,F=1,l=en,k=narrator,q=2;<base64(utf8-text)> ESC \
+```
+
+| Key | Default | Semantics |
+|---|---|---|
+| `i` | `0` | Associated audio stream ID (`0` = standalone pane caption not tied to an audio stream) |
+| `n` | `0` | Cue ID (`1..2³²-1`). Sending a new `a=s` with the same `(i, n)` **replaces** that cue in place (enabling live streaming partial → final updates). `n=0` with empty payload clears all active cues for stream `i`. |
+| `T` | `0` | Presentation timestamp in microseconds on stream `i`'s hardware DAC clock (`0` = display immediately). |
+| `D` | `0` | Display duration in milliseconds (`0` = remain visible until replaced, explicitly cleared, `a=x` flushed, or stream closed). |
+| `F` | `1` | Finality flag: `0` = interim/streaming hypothesis (terminal MAY style subtly, e.g. dimmed/italic), `1` = final committed cue. |
+| `l` | *(none)* | Optional BCP-47 language tag (e.g. `en`, `ja`, `es-MX`) so users can toggle or select a preferred subtitle language track. |
+| `k` | *(none)* | Optional speaker or track label (e.g. `assistant`, `user`, `sfx`, `narrator`). |
+| `m` | `0` | Standard chunking (`1` = more chunks follow) for long UTF-8 cues. |
+| `q` | `0` | `q=2` RECOMMENDED on streaming captions. |
+
+**Rendering & Synchronization Rules:**
+- **Payload:** Base64-encoded UTF-8 plain text (`\n` permitted for 2-line captions). An empty payload (`;` omitted or empty) clears cue `n` (or all cues on stream `i` when `n=0`).
+- **Clock sync:** When `i > 0` and `T > 0`, the terminal **SHOULD** display the cue when stream `i`'s hardware playback clock reaches `T` and hide it at `T + D*1000`.
+- **Flush & mute behavior:** `a=x` (flush) **MUST** discard pending unshown cues and clear active cues for stream `i` (critical for voice AI barge-in). Muting a stream (`M=1`) or tab **SHOULD NOT** hide subtitles — captions remain visible for accessibility and silent viewing.
+- **Bidirectional option:** Terminals with OS on-device speech recognition MAY also emit `a=s` cues from Terminal → Client on `stdin` for an open capture/duplex stream `i` (with `F=0` partials and `F=1` finals).
+- **Security:** Terminals **MUST** treat subtitle text strictly as untrusted plain text — **MUST NOT** interpret ANSI/VT escape sequences inside decoded subtitle bytes and **MUST** strip non-newline C0/C1 control characters.
 
 ---
 

@@ -14,6 +14,7 @@ Adding audio output — and especially **microphone input** — to a terminal em
 | T4 | **PTY `stdin` deadlock (DoS)** | Client opens `d=in` and stops reading `stdin`, blocking terminal PTY writes & `Ctrl+C` | Mandatory credit window (`W=` / `a=b`); non-blocking `drop-oldest` when credits hit 0; keyboard & signal bytes ALWAYS preempt audio frames. |
 | T5 | **Memory exhaustion (OOM)** | Client uploads huge `a=t` clips or opens 10,000 streams | Strict per-pane limits: max concurrent streams (RECOMMENDED: `16`), max clip cache (`S=`, RECOMMENDED: `16 MiB`), max jitter buffer (`250 ms`). |
 | T6 | **SHM path traversal / leak (`t=s`)** | Client passes `../../etc/passwd` or leaves orphaned `/dev/shm` files | Terminals MUST reject `t=s` names containing `/` after the leading `/` or `..`, reject `t=s` when the session is detected as remote (`SSH_CONNECTION` / non-local), and unlink SHM objects immediately after `mmap()`. |
+| T7 | **Subtitle escape injection / UI spoofing (`a=s`)** | Untrusted media or remote host embeds VT escape sequences or giant text inside `a=s` captions | Terminals MUST strip C0/C1/ESC control bytes (except `\n`), cap cue length (RECOMMENDED: `1024` UTF-8 bytes) and visible lines (RECOMMENDED: max 3 lines), and render captions strictly inside a clearly styled bottom overlay visually distinct from OS permission dialogs. |
 
 ---
 

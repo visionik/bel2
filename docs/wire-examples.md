@@ -92,3 +92,22 @@ T -> C: \x1b_Ai=10,t=s,r=48000,c=2;OK\x1b\\
 # On exit:
 C -> T: \x1b_Aa=c,i=10,q=2\x1b\\
 ```
+
+---
+
+## 6. Synced Subtitles & Streaming Live Captions (`a=s`)
+
+```text
+# Timed movie subtitle on playback stream id=10 (show at T=1.200s for 2.8s, English)
+# Base64("Welcome to the terminal.") = "V2VsY29tZSB0byB0aGUgdGVybWluYWwu"
+C -> T: \x1b_Aa=s,i=10,n=1,T=1200000,D=2800,F=1,l=en,q=2;V2VsY29tZSB0byB0aGUgdGVybWluYWwu\x1b\\
+
+# Streaming AI voice caption on duplex stream id=20 (interim F=0 updated in-place to final F=1)
+# Base64("Checking build...") = "Q2hlY2tpbmcgYnVpbGQuLi4="
+C -> T: \x1b_Aa=s,i=20,n=5,T=0,D=0,F=0,l=en,k=assistant,q=2;Q2hlY2tpbmcgYnVpbGQuLi4=\x1b\\
+# Base64("All 8 Kitty CTests passed!") = "QWxsIDggS2l0dHkgQ1Rlc3RzIHBhc3NlZCE="
+C -> T: \x1b_Aa=s,i=20,n=5,T=0,D=3500,F=1,l=en,k=assistant,q=2;QWxsIDggS2l0dHkgQ1Rlc3RzIHBhc3NlZCE=\x1b\\
+
+# Explicitly clear cue n=5 early (empty payload)
+C -> T: \x1b_Aa=s,i=20,n=5,q=2\x1b\\
+```

@@ -8,7 +8,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 APC_PREFIX = b"\x1b_A"
 ST = b"\x1b\\"
 DEFAULT_CHUNK_B64 = 4096
-VALID_ACTIONS = frozenset({"q", "o", "w", "r", "t", "u", "p", "x", "k", "b", "c"})
+VALID_ACTIONS = frozenset({"q", "o", "w", "r", "s", "t", "u", "p", "x", "k", "b", "c"})
 VALID_DIRECTIONS = frozenset({"out", "in", "duplex"})
 VALID_FORMATS = frozenset({"s16le", "f32le", "opus"})
 MAX_CAPTURE_CREDITS = 64
@@ -50,6 +50,35 @@ def encode_message(keys: Dict[str, object], payload: bytes = b"") -> bytes:
         b64 = base64.b64encode(payload)
         return APC_PREFIX + ctrl + b";" + b64 + ST
     return APC_PREFIX + ctrl + ST
+
+
+def encode_subtitle(
+    stream_id: int,
+    text: str,
+    cue_id: int = 0,
+    pts_us: int = 0,
+    duration_ms: int = 0,
+    final: bool = True,
+    lang: Optional[str] = None,
+    speaker: Optional[str] = None,
+    quiet: bool = True,
+) -> bytes:
+    """Encode an a=s UTF-8 timed subtitle / live caption cue (Section 6.8)."""
+    keys: Dict[str, object] = {
+        "a": "s",
+        "i": stream_id,
+        "n": cue_id,
+        "T": pts_us,
+        "D": duration_ms,
+        "F": 1 if final else 0,
+    }
+    if lang:
+        keys["l"] = lang
+    if speaker:
+        keys["k"] = speaker
+    if quiet:
+        keys["q"] = 2
+    return encode_message(keys, text.encode("utf-8") if text else b"")
 
 
 def encode_chunked(
