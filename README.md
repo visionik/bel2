@@ -54,20 +54,20 @@ sequenceDiagram
     participant T as Terminal (Local)
     participant U as User
 
-    C->>T: ESC _ A a=q,i=1 ST + CSI c (Probe capabilities)
-    T-->>C: ESC _ A i=1,v=1,d=play+capture,f=opus+s16le,r=48000,c=2,t=d+s,s=1;OK ST
-    C->>T: ESC _ A a=o,i=10,d=duplex,f=opus,r=48000,c=1,E=aec+ns,R=voice,W=16 ST
+    C->>T: Probe - a=q, i=1 (+ CSI c)
+    T-->>C: OK - v=1, d=play+capture, f=opus+s16le, r=48000, c=2, t=d+s, s=1
+    C->>T: Open duplex - a=o, i=10, d=duplex, f=opus, c=1, E=aec+ns, R=voice, W=16
     T->>U: Native mic permission prompt + red mic badge in pane chrome
     U->>T: Allow for this pane
-    T-->>C: ESC _ A i=10,r=48000,c=1,E=aec+ns;OK ST
+    T-->>C: OK - i=10, r=48000, c=1, E=aec+ns
     loop Full-Duplex 20ms Opus Frames (~5.4 KB/s each way)
-        T-->>C: ESC _ A a=r,i=10,n=1,T=20000,f=opus,L=42,V=1;<b64> ST
-        C->>T: ESC _ A a=w,i=10,n=1,T=20000,f=opus,q=2;<b64> ST
-        C->>T: ESC _ A a=s,i=10,n=1,F=0,l=en,q=2;<b64-caption> ST
+        T-->>C: Capture - a=r, i=10, n=1, T=20000, f=opus, L=42, V=1 [b64]
+        C->>T: Playback - a=w, i=10, n=1, T=20000, f=opus, q=2 [b64]
+        C->>T: Caption - a=s, i=10, n=1, F=0, l=en, q=2 [caption b64]
     end
     Note over C,T: User interrupts (barge-in)
-    C->>T: ESC _ A a=x,i=10,q=2 ST (Instant flush of queued TTS + captions)
-    C->>T: ESC _ A a=c,i=10,q=2 ST (Close stream, mic LED off)
+    C->>T: Flush - a=x, i=10, q=2 (stop queued TTS + captions)
+    C->>T: Close - a=c, i=10, q=2 (mic badge off)
 ```
 
 ## Wire Quick Reference
