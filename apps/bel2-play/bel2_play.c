@@ -181,12 +181,14 @@ static void usage(void) {
         "  --eq <B,M,T>       3-band EQ in dB (-12..+12) via ffmpeg (e.g. --eq 4,0,3)\n"
         "  --dsd-mode fast|hq SACD/DSD converter mode: fast (8-bit LUT+CIC) or hq (64-tap linear FIR)\n"
         "  --sacd-area st|mc  SACD .iso area: stereo (st) or multichannel 5.1 (mc)\n"
+        "  --ch-mask <hex>    Initial channel enable bitmask (default: 3ff = ch 1..10 all on)\n"
+        "  --ctrl-stdin       Read live 1..9,0 channel-toggle keys from piped stdin\n"
         "  --seconds <N>      Stop automatically after N seconds per track\n"
         "  --id <N>           BEL2 stream ID (default: 77)\n"
         "  -h, --help         Show this help\n"
         "\n"
         "Interactive keys (when stdin is a TTY):\n"
-        "  Space/p: pause/resume | n/Right: next | b/Left: prev | r: restart\n"
+        "  Space/p: pause/resume | n/Right: next | b/Left: prev | r: restart | 1-0: toggle ch 1-10\n"
         "  s: shuffle | l: repeat-one | +/-: vol | m: mute | v: debug | q: quit\n"
     );
 }
@@ -694,10 +696,26 @@ static void send_ctrl_state(uint32_t stream_id, float gain, bool muted, bool pau
     if (n > 0) write_all_stdout(buf, (size_t)n);
 }
 
+static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask) {
+    if (!ctrl_stdin) return;
+    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+    while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        uint8_t c = 0;
+        if (read(STDIN_FILENO, &c, 1) <= 0) break;
+        if (c >= '1' && c <= '9') {
+            *ch_mask ^= (uint16_t)(1U << (c - '1'));
+        } else if (c == '0') {
+            *ch_mask ^= (uint16_t)(1U << 9);
+        } else if (c == 'A') {
+            *ch_mask = 0x03FF;
+        }
+    }
+}
+
 /* Poll stdin non-blocking for interactive playback keys. Returns PLAY_* action (0 = continue). */
 static int poll_interactive_key(bool tty_keys, uint32_t stream_id, const char *title,
                                 bool *paused, bool *muted, float *gain, bool *debug,
-                                bool *repeat_one, bool captions) {
+                                bool *repeat_one, bool captions, uint16_t *ch_mask) {
     if (!tty_keys) return 0;
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
     if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) return 0;
@@ -759,6 +777,13 @@ static int poll_interactive_key(bool tty_keys, uint32_t stream_id, const char *t
         fprintf(stderr, "[bel2-play] repeat-one %s\n", *repeat_one ? "ON" : "OFF");
     } else if (c == 's' || c == 'S') {
         return PLAY_SHUFFLE;
+    } else if (c >= '1' && c <= '9') {
+        int idx = (int)(c - '1');
+        *ch_mask ^= (uint16_t)(1U << idx);
+        fprintf(stderr, "[bel2-play] ch %d %s (mask=0x%03x)\n", idx + 1, ((*ch_mask >> idx) & 1) ? "ON" : "OFF", (unsigned)*ch_mask);
+    } else if (c == '0') {
+        *ch_mask ^= (uint16_t)(1U << 9);
+        fprintf(stderr, "[bel2-play] ch 10 %s (mask=0x%03x)\n", ((*ch_mask >> 9) & 1) ? "ON" : "OFF", (unsigned)*ch_mask);
     }
     return 0;
 }
@@ -854,6 +879,8 @@ int main(int argc, char **argv) {
     bool has_eq = false;
     bool dsd_hq = true;
     bool sacd_prefer_mc = false;
+    uint16_t ch_mask = 0x03FF; /* channels 1..10 all enabled */
+    bool ctrl_stdin = false;
     double max_seconds = 0.0;
     const char *title_override = NULL;
 
@@ -891,6 +918,10 @@ int main(int argc, char **argv) {
             dsd_hq = (strcmp(argv[++i], "fast") != 0);
         } else if (strcmp(argv[i], "--sacd-area") == 0 && i + 1 < argc) {
             sacd_prefer_mc = (strcmp(argv[++i], "mc") == 0);
+        } else if (strcmp(argv[i], "--ch-mask") == 0 && i + 1 < argc) {
+            ch_mask = (uint16_t)(strtoul(argv[++i], NULL, 16) & 0x03FFU);
+        } else if (strcmp(argv[i], "--ctrl-stdin") == 0) {
+            ctrl_stdin = true;
         } else if (strcmp(argv[i], "--mic-loopback") == 0) {
             mic_loopback = true;
         } else if (strcmp(argv[i], "--51-test") == 0) {
@@ -1139,7 +1170,8 @@ int main(int argc, char **argv) {
             send_caption(stream_id, cap, 3000);
         }
         while (!g_stop) {
-            int kact = poll_interactive_key(tty_keys, stream_id, title, &paused, &muted, &gain, &debug, &repeat_one, captions);
+            poll_ctrl_pipe_mask(ctrl_stdin, &ch_mask);
+            int kact = poll_interactive_key(tty_keys, stream_id, title, &paused, &muted, &gain, &debug, &repeat_one, captions, &ch_mask);
             if (kact == PLAY_SHUFFLE) {
                 playlist_shuffle(playlist, pl_count, track_idx + 1);
                 fprintf(stderr, "[bel2-play] shuffled remaining %d track(s)\n", (pl_count > track_idx + 1) ? (pl_count - track_idx - 1) : 0);
@@ -1205,6 +1237,12 @@ int main(int argc, char **argv) {
                         if (bl > 1.0f) bl = 1.0f; else if (bl < -1.0f) bl = -1.0f;
                         if (br > 1.0f) br = 1.0f; else if (br < -1.0f) br = -1.0f;
                     }
+                    if (!((ch_mask >> 0) & 1)) fl = 0.0f;
+                    if (!((ch_mask >> 1) & 1)) fr = 0.0f;
+                    if (!((ch_mask >> 2) & 1)) fc = 0.0f;
+                    if (!((ch_mask >> 3) & 1)) lfe = 0.0f;
+                    if (!((ch_mask >> 4) & 1)) bl = 0.0f;
+                    if (!((ch_mask >> 5) & 1)) br = 0.0f;
                     f_mc[o + 0] = fl; f_mc[o + 1] = fc; f_mc[o + 2] = fr;
                     f_mc[o + 3] = bl; f_mc[o + 4] = br; f_mc[o + 5] = lfe;
                     if (debug) {
@@ -1229,6 +1267,14 @@ int main(int argc, char **argv) {
                     float br = (float)raw_mc[o + 5] / 32768.0f;
                     float sl = (float)raw_mc[o + 6] / 32768.0f;
                     float sr_s = (float)raw_mc[o + 7] / 32768.0f;
+                    if (!((ch_mask >> 0) & 1)) fl = 0.0f;
+                    if (!((ch_mask >> 1) & 1)) fr = 0.0f;
+                    if (!((ch_mask >> 2) & 1)) fc = 0.0f;
+                    if (!((ch_mask >> 3) & 1)) lfe = 0.0f;
+                    if (!((ch_mask >> 4) & 1)) bl = 0.0f;
+                    if (!((ch_mask >> 5) & 1)) br = 0.0f;
+                    if (!((ch_mask >> 6) & 1)) sl = 0.0f;
+                    if (!((ch_mask >> 7) & 1)) sr_s = 0.0f;
                     f_mc[o + 0] = fl; f_mc[o + 1] = fc; f_mc[o + 2] = fr;
                     f_mc[o + 3] = sl; f_mc[o + 4] = sr_s; f_mc[o + 5] = bl;
                     f_mc[o + 6] = br; f_mc[o + 7] = lfe;
@@ -1427,7 +1473,8 @@ int main(int argc, char **argv) {
     }
 
     while (!g_stop) {
-        int kact = poll_interactive_key(tty_keys, stream_id, title, &paused, &muted, &gain, &debug, &repeat_one, captions);
+        poll_ctrl_pipe_mask(ctrl_stdin, &ch_mask);
+        int kact = poll_interactive_key(tty_keys, stream_id, title, &paused, &muted, &gain, &debug, &repeat_one, captions, &ch_mask);
         if (kact == PLAY_SHUFFLE) {
             playlist_shuffle(playlist, pl_count, track_idx + 1);
             fprintf(stderr, "[bel2-play] shuffled remaining %d track(s)\n", (pl_count > track_idx + 1) ? (pl_count - track_idx - 1) : 0);
@@ -1439,6 +1486,15 @@ int main(int argc, char **argv) {
         }
         if (!read_exact(in_fp, pcm_buf, FRAME_BYTES)) {
             break;
+        }
+        if ((ch_mask & 0x03) != 0x03) {
+            int16_t *s16w = (int16_t *)pcm_buf;
+            bool on_l = (ch_mask & 1) != 0;
+            bool on_r = (ch_mask & 2) != 0;
+            for (int s = 0; s < FRAME_SAMPLES; s++) {
+                if (!on_l) s16w[s * 2] = 0;
+                if (!on_r) s16w[s * 2 + 1] = 0;
+            }
         }
         if (debug || meter_ms > 0) {
             const int16_t *s16 = (const int16_t *)pcm_buf;

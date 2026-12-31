@@ -355,7 +355,7 @@ class KittyVizRenderer:
         self._set_px(bg, cx, cy - 6, 175, 205, 240)
         return bytes(bg)
 
-    def render_zlib_b64(self, db_disp, peak_db, clipped, eq_disp, eq_peak, mode_flag: str, cx_norm: float, cy_norm: float, active_energy: float) -> str:
+    def render_zlib_b64(self, db_disp, peak_db, clipped, eq_disp, eq_peak, mode_flag: str, cx_norm: float, cy_norm: float, active_energy: float, ch_mask: int = 0x3FF) -> str:
         bg_bytes = self._bg_by_mode.get(mode_flag)
         if bg_bytes is None:
             bg_bytes = self._build_background(mode_flag)
@@ -378,17 +378,19 @@ class KittyVizRenderer:
 
         for row_i, ci in enumerate(ch_indices):
             y0 = 5 + row_i * slot_h
-            norm = dbfs_to_norm(db_disp[ci])
-            pk_norm = dbfs_to_norm(peak_db[ci])
+            ch_on = bool((ch_mask >> ci) & 1)
+            norm = dbfs_to_norm(db_disp[ci]) if ch_on else 0.0
+            pk_norm = dbfs_to_norm(peak_db[ci]) if ch_on else 0.0
             fill_w = int(round(norm * bar_w))
             pk_x = bar_x0 + int(round(pk_norm * (bar_w - 1)))
+            row_track = track_row if ch_on else (bytes([36, 18, 24]) * bar_w)
 
             for dy in range(bar_h):
                 py = y0 + dy
                 if py >= self.meter_h - 9:
                     break
                 o = (py * self.w + bar_x0) * 3
-                buf[o : o + bar_w * 3] = track_row
+                buf[o : o + bar_w * 3] = row_track
                 if fill_w > 0:
                     buf[o : o + fill_w * 3] = self._grad_row[: fill_w * 3]
                 if pk_norm > 0.02 and bar_x0 <= pk_x < bar_x0 + bar_w:
@@ -396,7 +398,7 @@ class KittyVizRenderer:
                     buf[po] = 240
                     buf[po + 1] = 246
                     buf[po + 2] = 255
-                if clipped[ci]:
+                if clipped[ci] and ch_on:
                     co = (py * self.w + bar_x0 + bar_w - 3) * 3
                     buf[co : co + 9] = b"\xff\x38\x48" * 3
 
@@ -508,6 +510,7 @@ class Bel2TuiPlayer:
         self.playing_idx = -1
         self.paused = False
         self.muted = False
+        self.ch_mask = 0x03FF  # 10-bit channel enable mask (keys 1..9, 0)
         self.repeat_one = False
         self.search_mode = False
         self.search_query = ""
@@ -716,6 +719,9 @@ class Bel2TuiPlayer:
             "-v",
             "--meter-ms",
             "20",
+            "--ctrl-stdin",
+            "--ch-mask",
+            f"{self.ch_mask:x}",
             "--no-captions",
             "--id",
             str(STREAM_ID),
@@ -732,7 +738,7 @@ class Bel2TuiPlayer:
         try:
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
@@ -1019,13 +1025,18 @@ class Bel2TuiPlayer:
                 stats_y = body_top + 3 + (art_rows + 1 if art_rows >= 4 else 0)
                 stdscr.addnstr(stats_y, rx + 1, stats_line, right_w - 2, c_dim)
 
-                # Compact numeric dBFS readout strip right above the GPU canvas
+                # Compact numeric dBFS / channel mute readout strip right above the GPU canvas
+                def ch_tag(ci: int, name: str) -> str:
+                    if not ((self.ch_mask >> ci) & 1):
+                        return f"{name}:OFF"
+                    return f"{name}:{int(round(self.db_disp[ci])):3d}"
+
                 if self.mode_flag == "--stereo":
-                    rd = f"L:{int(round(self.db_disp[0])):3d}  R:{int(round(self.db_disp[1])):3d} dBFS"
+                    rd = f"1:{ch_tag(0, 'L')}  2:{ch_tag(1, 'R')} dBFS"
                 elif self.mode_flag == "--71":
-                    rd = f"FL:{int(round(self.db_disp[0])):3d} FR:{int(round(self.db_disp[1])):3d} FC:{int(round(self.db_disp[2])):3d} SL:{int(round(self.db_disp[6])):3d} SR:{int(round(self.db_disp[7])):3d}"
+                    rd = f"{ch_tag(0,'FL')} {ch_tag(1,'FR')} {ch_tag(2,'FC')} {ch_tag(4,'BL')} {ch_tag(5,'BR')}"
                 else:
-                    rd = f"FL:{int(round(self.db_disp[0])):3d} FR:{int(round(self.db_disp[1])):3d} FC:{int(round(self.db_disp[2])):3d} LFE:{int(round(self.db_disp[3])):3d}"
+                    rd = f"{ch_tag(0,'FL')} {ch_tag(1,'FR')} {ch_tag(2,'FC')} {ch_tag(3,'LFE')} {ch_tag(4,'BL')} {ch_tag(5,'BR')}"
                 stdscr.addnstr(stats_y + 1, rx + 1, rd, right_w - 2, c_dim)
 
                 viz_y = stats_y + 2
@@ -1039,6 +1050,7 @@ class Bel2TuiPlayer:
                             self.db_disp, self.peak_db, self.clipped,
                             self.eq_disp, self.eq_peak,
                             self.mode_flag, self.centroid_x, self.centroid_y, etot,
+                            self.ch_mask,
                         )
             else:
                 # Unicode/ASCII fallback mode
@@ -1057,8 +1069,9 @@ class Bel2TuiPlayer:
                     all_labels = ["FL ", "FR ", "FC ", "LFE", "BL ", "BR ", "SL ", "SR "]
                     bar_w = max(8, right_w - 16)
                     for ci in range(ch_count):
-                        norm = dbfs_to_norm(self.db_disp[ci])
-                        pk_norm = dbfs_to_norm(self.peak_db[ci])
+                        ch_on = bool((self.ch_mask >> ci) & 1)
+                        norm = dbfs_to_norm(self.db_disp[ci]) if ch_on else 0.0
+                        pk_norm = dbfs_to_norm(self.peak_db[ci]) if ch_on else 0.0
                         sub = int(round(norm * bar_w * 2))
                         full = sub // 2
                         half = sub % 2
@@ -1074,9 +1087,9 @@ class Bel2TuiPlayer:
                             else:
                                 chars.append("░")
                         bar = "".join(chars)
-                        db_txt = " CLIP" if self.clipped[ci] and self.db_disp[ci] >= -3.0 else f"{int(round(self.db_disp[ci])):3d}dB"
+                        db_txt = "  OFF" if not ch_on else (" CLIP" if self.clipped[ci] and self.db_disp[ci] >= -3.0 else f"{int(round(self.db_disp[ci])):3d}dB")
                         b_attr = (
-                            c_dim if sub == 0
+                            c_dim if (not ch_on or sub == 0)
                             else (c_bar_hi if self.db_disp[ci] >= -3.0 else (c_bar_mid if self.db_disp[ci] >= -12.0 else c_bar_lo))
                         )
                         stdscr.addnstr(meter_y + 1 + ci, rx + 1, f"{all_labels[ci]} [{bar}] {db_txt}", right_w - 2, b_attr)
@@ -1151,7 +1164,7 @@ class Bel2TuiPlayer:
                         lfe_attr = c_bar_hi if self.db_disp[3] >= -6.0 else (c_bar_mid if e_lfe > 0.45 else c_bar_lo if lfe_fill > 0 else c_dim)
                         stdscr.addnstr(radar_y + 8, ox + 2, f"SUB [{lfe_bar}] {int(round(self.db_disp[3])):3d}dB", right_w - 4, lfe_attr)
 
-        footer = " Enter:Play Space:Pause n/b:Next/Prev c:Ch e:EQ [/]:Sync a:AutoSync g:GPU/TUI +/-:Vol q:Quit "
+        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:ChOn/Off c:Ch e:EQ [/]:Sync a:AutoSync g:GPU/TUI q:Quit "
         stdscr.addnstr(h - 1, 0, footer.ljust(w), w - 1, c_hdr)
         stdscr.noutrefresh()
         with self.tty_lock:
@@ -1303,6 +1316,20 @@ class Bel2TuiPlayer:
                 elif ch in (ord("m"), ord("M")):
                     self.muted = not self.muted
                     self.send_bel2_ctrl()
+                elif (ord("1") <= ch <= ord("9")) or ch == ord("0"):
+                    idx = 9 if ch == ord("0") else (ch - ord("1"))
+                    self.ch_mask ^= (1 << idx)
+                    with self.proc_lock:
+                        p = self.proc
+                    if p is not None and p.stdin is not None:
+                        try:
+                            p.stdin.write(bytes([ch]))
+                            p.stdin.flush()
+                        except Exception:
+                            pass
+                    ch_names = ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR", "TFL", "TFR"]
+                    state_s = "ON" if ((self.ch_mask >> idx) & 1) else "OFF"
+                    self.status_msg = f"Ch {idx + 1} ({ch_names[idx]}): {state_s}"
                 elif ch == ord("["):
                     self.sync_delay_ms = max(0, self.sync_delay_ms - 20)
                     self.has_saved_sync = True
