@@ -568,6 +568,7 @@ class Bel2TuiPlayer:
         self.sync_delay_ms = int(cfg.get("sync_delay_ms", default_sync))
         self.sync_delay_ms = max(0, min(1500, self.sync_delay_ms))
         self.eq_idx = int(cfg.get("eq_idx", 0)) % len(EQ_PRESETS)
+        self.sticky_peaks = bool(cfg.get("sticky_peaks", True))
 
         self.kitty_avail = (not force_ascii) and detect_kitty_graphics()
         self.use_kitty_viz = self.kitty_avail and bool(cfg.get("kitty_viz", True))
@@ -640,6 +641,7 @@ class Bel2TuiPlayer:
                 "mode_flag": self.mode_flag,
                 "kitty_viz": self.use_kitty_viz,
                 "eq_idx": self.eq_idx,
+                "sticky_peaks": self.sticky_peaks,
             }
             tmp = CONFIG_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -952,12 +954,12 @@ class Bel2TuiPlayer:
             if rv >= self.eq_disp[bi]:
                 self.eq_disp[bi] = rv
             else:
-                self.eq_disp[bi] = max(rv, self.eq_disp[bi] * 0.82)
+                self.eq_disp[bi] = max(rv, self.eq_disp[bi] * 0.78)
             if self.eq_disp[bi] >= self.eq_peak[bi]:
                 self.eq_peak[bi] = self.eq_disp[bi]
                 self.eq_peak_ts[bi] = now_m
-            elif now_m - self.eq_peak_ts[bi] > 0.30:
-                self.eq_peak[bi] = max(self.eq_disp[bi], self.eq_peak[bi] - 0.03)
+            elif (not self.sticky_peaks) and (now_m - self.eq_peak_ts[bi] > 0.30):
+                self.eq_peak[bi] = max(self.eq_disp[bi], self.eq_peak[bi] - 0.036)
 
         for ci in range(8):
             raw_v = 0.0 if (self.paused or self.muted) else self.rms[ci]
@@ -967,12 +969,12 @@ class Bel2TuiPlayer:
             if raw_db >= self.db_disp[ci]:
                 self.db_disp[ci] = raw_db
             else:
-                self.db_disp[ci] = max(raw_db, self.db_disp[ci] - 1.1)
+                self.db_disp[ci] = max(raw_db, self.db_disp[ci] - 1.32)
             if self.db_disp[ci] >= self.peak_db[ci]:
                 self.peak_db[ci] = self.db_disp[ci]
                 self.peak_ts[ci] = now_m
-            elif now_m - self.peak_ts[ci] > 0.35:
-                self.peak_db[ci] = max(self.db_disp[ci], self.peak_db[ci] - 0.6)
+            elif (not self.sticky_peaks) and (now_m - self.peak_ts[ci] > 0.35):
+                self.peak_db[ci] = max(self.db_disp[ci], self.peak_db[ci] - 0.72)
 
         e_fl = dbfs_to_norm(self.db_disp[0]) ** 1.5
         e_fr = dbfs_to_norm(self.db_disp[1]) ** 1.5
@@ -1022,8 +1024,9 @@ class Bel2TuiPlayer:
         if self.muted:
             flags.append("MUTED")
         fstr = (" [" + ",".join(flags) + "]") if flags else ""
+        pk_lbl = "Pk:Sticky" if self.sticky_peaks else "Pk:Decay"
         eq_lbl = EQ_PRESETS[self.eq_idx][0]
-        hdr = f" BEL2 Spatial Player | {mode_lbl} | EQ:{eq_lbl} | {state_lbl}{fstr} | Vol {int(round(self.gain * 100))}% | {viz_lbl} | {len(self.tracks)} tracks "
+        hdr = f" BEL2 Spatial Player | {mode_lbl} | EQ:{eq_lbl} | {pk_lbl} | {state_lbl}{fstr} | Vol {int(round(self.gain * 100))}% | {viz_lbl} | {len(self.tracks)} tracks "
         stdscr.addnstr(0, 0, hdr.ljust(w), w, c_hdr)
 
         right_w = 44 if w >= 104 else (38 if w >= 88 else 0)
@@ -1234,7 +1237,7 @@ class Bel2TuiPlayer:
                         lfe_attr = c_bar_hi if self.db_disp[3] >= -6.0 else (c_bar_mid if e_lfe > 0.45 else c_bar_lo if lfe_fill > 0 else c_dim)
                         stdscr.addnstr(radar_y + 8, ox + 2, f"SUB [{lfe_bar}] {int(round(self.db_disp[3])):3d}dB", right_w - 4, lfe_attr)
 
-        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:AllOn c:Ch e:EQ [/]:Sync a:AutoSync q:Quit "
+        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:All h:PeakHold c:Ch e:EQ [/]:Sync a:Sync q:Quit "
         stdscr.addnstr(h - 1, 0, footer.ljust(w), w - 1, c_hdr)
         stdscr.noutrefresh()
         with self.tty_lock:
@@ -1365,6 +1368,10 @@ class Bel2TuiPlayer:
                         if not self.use_kitty_viz:
                             self.clear_kitty_img(KITTY_VIZ_ID)
                         self.save_config()
+                elif ch in (ord("h"), ord("H")):
+                    self.sticky_peaks = not self.sticky_peaks
+                    self.save_config()
+                    self.status_msg = "Peak hold: STICKY (per song)" if self.sticky_peaks else "Peak hold: DECAY"
                 elif ch in (ord("s"), ord("S")):
                     if len(self.tracks) > 1:
                         cur = self.tracks[self.playing_idx] if 0 <= self.playing_idx < len(self.tracks) else None
