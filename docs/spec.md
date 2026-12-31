@@ -144,6 +144,8 @@ Terminals **MUST** support mono (`c=1`) and stereo (`c=2`). Multi-channel playba
 
 Stream IDs (`i=<uint32>`, `1..4294967295`) are scoped **per terminal pane/PTY**. Stream ID `0` is reserved.
 
+The recommended concurrent playback stream limit is 64 per pane. The Zig engine and default C reference mixer use this limit; the Zig cached-clip playback bus shares these slots.
+
 ### 6.1 Open Stream (`a=o`)
 
 ```text

@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 #ifndef BEL2_MIXER_MAX_STREAMS
-#define BEL2_MIXER_MAX_STREAMS 16u
+#define BEL2_MIXER_MAX_STREAMS 64u
 #endif
 
 #ifndef BEL2_MIXER_SCRATCH_FRAMES

@@ -448,7 +448,10 @@ pub fn main(init: std.process.Init) !void {
         _ = c.tcsetattr(c.STDIN_FILENO, c.TCSA.NOW, &orig_termios);
     };
 
-    var engine = pipeline.MixerEngine.init(alloc);
+    const engine = try alloc.create(pipeline.MixerEngine);
+    defer alloc.destroy(engine);
+    // Initialize in place without a large by-value return on the stack.
+    engine.* = .{ .alloc = alloc };
     defer engine.deinit();
     var output: audio.OutputDevice = .{};
     defer output.stop();
@@ -465,7 +468,7 @@ pub fn main(init: std.process.Init) !void {
         .stdout_is_tty = c.isatty(c.STDOUT_FILENO) == 1,
         .allow_mic = allow_mic,
         .allow_shm = allow_shm,
-        .engine = &engine,
+        .engine = engine,
         .output = &output,
         .capture = &capture,
         .mic_dev = &mic_dev,
