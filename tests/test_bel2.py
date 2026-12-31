@@ -213,12 +213,14 @@ int main(void) {
     assert(buf[0] == 0.0f && buf[1] == 0.0f);
     mix.master_muted = false;
 
-    /* 4. Ear-safety soft limiter protects against 16 full-scale streams (Threat T3) */
+    /* 4. Ear-safety soft limiter protects against 64 full-scale streams (Threat T3) */
     bel2_mixer_init(&mix);
     const_src_t blast = {1.0f, -1.0f};
-    for (uint32_t id = 1; id <= BEL2_MIXER_MAX_STREAMS; ++id) {
-        assert(bel2_mixer_attach(&mix, id, pull_const, &blast, 10.0f, 0.0f) >= 0);
+    assert(BEL2_MIXER_MAX_STREAMS == 64u);
+    for (uint32_t id = 1; id <= 64u; ++id) {
+        assert(bel2_mixer_attach(&mix, id, pull_const, &blast, 10.0f, 0.0f) == (int)(id - 1u));
     }
+    assert(bel2_mixer_attach(&mix, 65, pull_const, &blast, 1.0f, 0.0f) == -1);
     bel2_mixer_render_f32(&mix, buf, 4);
     assert(buf[0] > 0.85f && buf[0] <= 1.0f);
     assert(buf[1] < -0.85f && buf[1] >= -1.0f);

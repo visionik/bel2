@@ -13,7 +13,7 @@ const opus = @import("opus.zig");
 const shm = @import("shm.zig");
 
 pub const device_sample_rate: u32 = 48000;
-pub const max_streams: usize = 16;
+pub const max_streams: usize = 64;
 pub const max_cached_clips: usize = 32;
 pub const ring_capacity_frames: usize = 16384; // ~341 ms at 48 kHz (power of 2)
 
@@ -693,7 +693,7 @@ pub const CaptureSession = struct {
 // Unit Tests
 // -----------------------------------------------------------------------------
 
-test "ITU 5.1 downmix, mixer pan, mute, and 16-stream ear-safety limiter" {
+test "ITU 5.1 downmix, mixer pan, mute, and 64-stream ear-safety limiter" {
     const alloc = std.testing.allocator;
 
     // 1. 5.1 -> 2.0 ITU-R BS.775 downmix
@@ -704,7 +704,10 @@ test "ITU 5.1 downmix, mixer pan, mute, and 16-stream ear-safety limiter" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.4 + 0.70710678 * 0.5 + 0.70710678 * 0.3), out20[1], 1e-5);
 
     // 2. Multi-stream mixer + pan + master mute + clipping safety
-    var eng = MixerEngine.init(alloc);
+    const eng = try alloc.create(MixerEngine);
+    defer alloc.destroy(eng);
+    // Initialize in place without a large by-value return on the stack.
+    eng.* = .{ .alloc = alloc };
     defer eng.deinit();
 
     const s1 = try eng.openStream(1, .f32le, 48000, 2, .stereo);
@@ -724,16 +727,27 @@ test "ITU 5.1 downmix, mixer pan, mute, and 16-stream ear-safety limiter" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), out[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), out[1], 1e-5);
 
-    // 3. 16 full-scale streams must stay safely bounded <= 1.0
+    // 3. 64 full-scale streams must stay safely bounded <= 1.0
     eng.closeAll();
     const blast = [_]f32{ 1.0, -1.0, 1.0, -1.0 };
-    for (1..max_streams + 1) |id| {
+    try std.testing.expectEqual(@as(usize, 64), max_streams);
+    for (1..65) |id| {
         _ = try eng.openStream(@intCast(id), .f32le, 48000, 2, .stereo);
         _ = try eng.writeEncoded(@intCast(id), 0, std.mem.sliceAsBytes(&blast));
     }
+    try std.testing.expectError(error.TooManyStreams, eng.openStream(65, .f32le, 48000, 2, .stereo));
     eng.renderStereo(&out);
     try std.testing.expect(out[0] > 0.85 and out[0] <= 1.0);
     try std.testing.expect(out[1] < -0.85 and out[1] >= -1.0);
+
+    // The clip bus shares the same pool and can use the last slot, not a fixed index.
+    try eng.uploadClip(100, .f32le, 48000, 2, .stereo, std.mem.sliceAsBytes(&blast));
+    try std.testing.expectError(error.TooManyStreams, eng.triggerClip(100, 1.0, 0.0));
+    eng.closeStream(64);
+    try std.testing.expectEqual(@as(usize, 2), try eng.triggerClip(100, 1.0, 0.0));
+    try std.testing.expect(eng.findStream(eng.sfx_stream_id).? == &eng.streams[63]);
+    try std.testing.expectEqual(@as(usize, 2), try eng.triggerClip(100, 1.0, 0.0));
+    try std.testing.expectError(error.TooManyStreams, eng.openStream(65, .f32le, 48000, 2, .stereo));
 }
 
 test "opus encode/decode roundtrip when enabled" {
