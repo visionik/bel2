@@ -181,6 +181,7 @@ static void usage(void) {
         "  --eq <B,M,T>       3-band EQ in dB (-12..+12) via ffmpeg (e.g. --eq 4,0,3)\n"
         "  --dsd-mode fast|hq SACD/DSD converter mode: fast (8-bit LUT+CIC) or hq (64-tap linear FIR)\n"
         "  --sacd-area st|mc  SACD .iso area: stereo (st) or multichannel 5.1 (mc)\n"
+        "  --sacd-track <N>   Play specific 1-indexed track from SACD .iso (0 = whole disc)\n"
         "  --ch-mask <hex>    Initial channel enable bitmask (default: 3ff = ch 1..10 all on)\n"
         "  --ctrl-stdin       Read live 1..9,0 channel-toggle keys from piped stdin\n"
         "  --seconds <N>      Stop automatically after N seconds per track\n"
@@ -487,10 +488,13 @@ static uint32_t sacd_u32be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask);
+
 /* Stream raw DSD sectors from a ripped SACD .iso (ScarletBook 2048/2064) -> 48kHz PCM -> BEL2 */
 static int play_sacd_iso(const char *iso_path, uint32_t stream_id, float gain,
                          bool captions, bool debug, int meter_ms,
-                         bool prefer_mc, bool hq_mode, double max_seconds) {
+                         bool prefer_mc, bool hq_mode, int sacd_track,
+                         bool ctrl_stdin, uint16_t *ch_mask, double max_seconds) {
     FILE *fp = fopen(iso_path, "rb");
     if (!fp) {
         perror("fopen sacd iso");
@@ -532,6 +536,24 @@ static int play_sacd_iso(const char *iso_path, uint32_t stream_id, float gain,
     if (ch > 6) ch = 6;
     uint32_t tr_start = sacd_u32be(sec + pay_off + 48);
     uint32_t tr_end   = sacd_u32be(sec + pay_off + 52);
+    int tr_count = sec[pay_off + 44];
+    /* If --sacd-track N is requested, look up track N in SACDTRL1 (sector area_lsn + 1) */
+    if (sacd_track > 0 && sacd_track <= tr_count) {
+        uint8_t trl[2064];
+        if (fseeko(fp, (off_t)(area_lsn + 1) * sec_size, SEEK_SET) == 0 &&
+            fread(trl, 1, (size_t)sec_size, fp) == (size_t)sec_size &&
+            memcmp(trl + pay_off, "SACDTRL1", 8) == 0) {
+            int ti = sacd_track - 1;
+            int len_off = (sec_size >= pay_off + 8 + 255 * 4 + tr_count * 4)
+                ? (pay_off + 8 + 255 * 4) : (pay_off + 8 + tr_count * 4);
+            uint32_t ts = sacd_u32be(trl + pay_off + 8 + ti * 4);
+            uint32_t tl = sacd_u32be(trl + len_off + ti * 4);
+            if (ts > 0 && tl > 0) {
+                tr_start = ts;
+                tr_end = ts + tl - 1;
+            }
+        }
+    }
     if (debug) {
         fprintf(stderr, "[bel2-play] sacd: %s | sector=%d | area=%s (%dch) | LSN %u..%u | mode=%s\n",
             iso_path, sec_size, is_mc ? "5.1 MC" : "2.0 Stereo", ch,
@@ -586,6 +608,7 @@ static int play_sacd_iso(const char *iso_path, uint32_t stream_id, float gain,
 
     if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
         for (uint32_t lsn = tr_start; lsn <= tr_end && !g_stop; lsn++) {
+            poll_ctrl_pipe_mask(ctrl_stdin, ch_mask);
             if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
             uint8_t h0 = sec[pay_off];
             uint8_t h1 = sec[pay_off + 1];
@@ -618,6 +641,7 @@ static int play_sacd_iso(const char *iso_path, uint32_t stream_id, float gain,
                         }
                         if (s > 1.0f) s = 1.0f;
                         if (s < -1.0f) s = -1.0f;
+                        if (!((*ch_mask >> c) & 1)) s = 0.0f;
                         pcm_frame[pcm_fill * ch + c] = s;
                         if (meter_ms > 0) meter_sq[c] += (double)s * (double)s;
                         ch_acc[c] = 0.0f;
@@ -696,6 +720,22 @@ static void send_ctrl_state(uint32_t stream_id, float gain, bool muted, bool pau
     if (n > 0) write_all_stdout(buf, (size_t)n);
 }
 
+static int shift_digit_to_idx(uint8_t c) {
+    switch (c) {
+        case '!': return 0;
+        case '@': return 1;
+        case '#': return 2;
+        case '$': return 3;
+        case '%': return 4;
+        case '^': return 5;
+        case '&': return 6;
+        case '*': return 7;
+        case '(': return 8;
+        case ')': return 9;
+        default: return -1;
+    }
+}
+
 static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask) {
     if (!ctrl_stdin) return;
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
@@ -708,6 +748,12 @@ static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask) {
             *ch_mask ^= (uint16_t)(1U << 9);
         } else if (c == 'A') {
             *ch_mask = 0x03FF;
+        } else {
+            int sidx = shift_digit_to_idx(c);
+            if (sidx >= 0) {
+                uint16_t solo_bit = (uint16_t)(1U << sidx);
+                *ch_mask = (*ch_mask == solo_bit) ? 0x03FF : solo_bit;
+            }
         }
     }
 }
@@ -784,6 +830,16 @@ static int poll_interactive_key(bool tty_keys, uint32_t stream_id, const char *t
     } else if (c == '0') {
         *ch_mask ^= (uint16_t)(1U << 9);
         fprintf(stderr, "[bel2-play] ch 10 %s (mask=0x%03x)\n", ((*ch_mask >> 9) & 1) ? "ON" : "OFF", (unsigned)*ch_mask);
+    } else if (c == 'A') {
+        *ch_mask = 0x03FF;
+        fprintf(stderr, "[bel2-play] all channels ON (mask=0x3ff)\n");
+    } else {
+        int sidx = shift_digit_to_idx(c);
+        if (sidx >= 0) {
+            uint16_t solo_bit = (uint16_t)(1U << sidx);
+            *ch_mask = (*ch_mask == solo_bit) ? 0x03FF : solo_bit;
+            fprintf(stderr, "[bel2-play] ch %d %s (mask=0x%03x)\n", sidx + 1, (*ch_mask == solo_bit) ? "SOLO" : "ALL ON", (unsigned)*ch_mask);
+        }
     }
     return 0;
 }
@@ -879,6 +935,7 @@ int main(int argc, char **argv) {
     bool has_eq = false;
     bool dsd_hq = true;
     bool sacd_prefer_mc = false;
+    int sacd_track = 0;
     uint16_t ch_mask = 0x03FF; /* channels 1..10 all enabled */
     bool ctrl_stdin = false;
     double max_seconds = 0.0;
@@ -918,6 +975,8 @@ int main(int argc, char **argv) {
             dsd_hq = (strcmp(argv[++i], "fast") != 0);
         } else if (strcmp(argv[i], "--sacd-area") == 0 && i + 1 < argc) {
             sacd_prefer_mc = (strcmp(argv[++i], "mc") == 0);
+        } else if (strcmp(argv[i], "--sacd-track") == 0 && i + 1 < argc) {
+            sacd_track = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ch-mask") == 0 && i + 1 < argc) {
             ch_mask = (uint16_t)(strtoul(argv[++i], NULL, 16) & 0x03FFU);
         } else if (strcmp(argv[i], "--ctrl-stdin") == 0) {
@@ -1049,7 +1108,8 @@ int main(int argc, char **argv) {
         int play_res = PLAY_EOF;
         if (has_iso_ext(input_src)) {
             play_sacd_iso(input_src, stream_id, gain, captions, debug, meter_ms,
-                sacd_prefer_mc || (surround_ch >= 6), dsd_hq, max_seconds);
+                sacd_prefer_mc || (surround_ch >= 6), dsd_hq, sacd_track,
+                ctrl_stdin, &ch_mask, max_seconds);
             goto track_advance;
         }
         FILE *in_fp = stdin;

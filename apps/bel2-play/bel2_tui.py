@@ -92,6 +92,74 @@ def parse_m3u8(path: str):
     return tracks
 
 
+def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
+    """Parse ScarletBook Master TOC + Area TOC + SACDTRL1 (+ SACDTTxt if present) from an SACD .iso."""
+    tracks = []
+    if not os.path.exists(iso_path):
+        return tracks
+    try:
+        with open(iso_path, "rb") as f:
+            sec_size = 0
+            pay_off = 0
+            mt = b""
+            for sz, off in ((2048, 0), (2064, 12)):
+                f.seek(510 * sz)
+                buf = f.read(sz)
+                if len(buf) == sz and buf[off : off + 8] == b"SACDMTOC":
+                    sec_size, pay_off, mt = sz, off, buf
+                    break
+            if sec_size == 0:
+                return tracks
+            two_lsn = int.from_bytes(mt[pay_off + 64 : pay_off + 68], "big")
+            mc_lsn = int.from_bytes(mt[pay_off + 72 : pay_off + 76], "big")
+            area_lsn = mc_lsn if (prefer_mc and mc_lsn > 0) else (two_lsn if two_lsn > 0 else mc_lsn)
+            if area_lsn <= 0:
+                return tracks
+            f.seek(area_lsn * sec_size)
+            at = f.read(sec_size)
+            if len(at) < sec_size:
+                return tracks
+            is_mc = at[pay_off : pay_off + 8] == b"MULCHTOC"
+            area_tag = "5.1 SACD" if is_mc else "2.0 SACD"
+            tr_count = min(99, at[pay_off + 44])
+            # Optional SACDTTxt track titles (search sectors area_lsn+2..area_lsn+8)
+            titles = {}
+            for delta in range(2, 9):
+                f.seek((area_lsn + delta) * sec_size)
+                tx = f.read(sec_size)
+                if len(tx) == sec_size and tx[pay_off : pay_off + 8] == b"SACDTTxt":
+                    for ti in range(tr_count):
+                        p_off = int.from_bytes(tx[pay_off + 8 + ti * 2 : pay_off + 10 + ti * 2], "big")
+                        if 8 <= p_off < sec_size - pay_off - 4:
+                            raw_s = tx[pay_off + p_off : pay_off + p_off + 64].split(b"\x00", 1)[0]
+                            name = raw_s.decode("latin-1", errors="replace").strip()
+                            if name:
+                                titles[ti + 1] = name
+                    break
+            # Read SACDTRL1 at area_lsn + 1 for durations
+            f.seek((area_lsn + 1) * sec_size)
+            trl = f.read(sec_size)
+            has_trl = (len(trl) == sec_size and trl[pay_off : pay_off + 8] == b"SACDTRL1")
+            len_off = (pay_off + 8 + 255 * 4) if (sec_size >= pay_off + 8 + 255 * 4 + tr_count * 4) else (pay_off + 8 + tr_count * 4)
+            base_name = os.path.splitext(os.path.basename(iso_path))[0]
+            for ti in range(max(1, tr_count)):
+                dur_str = ""
+                if has_trl and len_off + (ti + 1) * 4 <= sec_size:
+                    l_lsn = int.from_bytes(trl[len_off + ti * 4 : len_off + (ti + 1) * 4], "big")
+                    secs = l_lsn // (225 if is_mc else 75)
+                    if secs > 0:
+                        dur_str = f" ({secs // 60:d}:{secs % 60:02d})"
+                t_title = titles.get(ti + 1, f"{base_name} - Track {ti + 1:02d}")
+                tracks.append({
+                    "src": iso_path,
+                    "title": f"[{area_tag}] {t_title}{dur_str}",
+                    "sacd_track": ti + 1,
+                })
+    except Exception:
+        pass
+    return tracks
+
+
 def extract_yt_id(url: str):
     m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url)
     return m.group(1) if m else None
@@ -730,6 +798,8 @@ class Bel2TuiPlayer:
         ]
         if self.mode_flag in ("--51", "--71"):
             cmd.append(self.mode_flag)
+        if item.get("sacd_track"):
+            cmd.extend(["--sacd-track", str(item["sacd_track"])])
         eq_b, eq_m, eq_t = EQ_PRESETS[self.eq_idx][1]
         if eq_b != 0 or eq_m != 0 or eq_t != 0:
             cmd.extend(["--eq", f"{eq_b},{eq_m},{eq_t}"])
@@ -1164,7 +1234,7 @@ class Bel2TuiPlayer:
                         lfe_attr = c_bar_hi if self.db_disp[3] >= -6.0 else (c_bar_mid if e_lfe > 0.45 else c_bar_lo if lfe_fill > 0 else c_dim)
                         stdscr.addnstr(radar_y + 8, ox + 2, f"SUB [{lfe_bar}] {int(round(self.db_disp[3])):3d}dB", right_w - 4, lfe_attr)
 
-        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:ChOn/Off c:Ch e:EQ [/]:Sync a:AutoSync g:GPU/TUI q:Quit "
+        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:AllOn c:Ch e:EQ [/]:Sync a:AutoSync q:Quit "
         stdscr.addnstr(h - 1, 0, footer.ljust(w), w - 1, c_hdr)
         stdscr.noutrefresh()
         with self.tty_lock:
@@ -1338,10 +1408,40 @@ class Bel2TuiPlayer:
                     self.sync_delay_ms = min(1500, self.sync_delay_ms + 20)
                     self.has_saved_sync = True
                     self.save_config()
-                elif ch in (ord("a"), ord("A")):
+                elif ch == ord("a"):
                     self.force_clock_sync = True
                     self.status_msg = "Querying BEL2 a=k clock..."
                     self.query_bel2_clock()
+                elif ch == ord("A"):
+                    self.ch_mask = 0x03FF
+                    with self.proc_lock:
+                        p = self.proc
+                    if p is not None and p.stdin is not None:
+                        try:
+                            p.stdin.write(b"A")
+                            p.stdin.flush()
+                        except Exception:
+                            pass
+                    self.status_msg = "All channels ON (1-10)"
+                elif chr(ch) in "!@#$%^&*()" if 32 <= ch <= 126 else False:
+                    shift_map = "!@#$%^&*()"
+                    idx = shift_map.index(chr(ch))
+                    solo_bit = 1 << idx
+                    self.ch_mask = 0x03FF if self.ch_mask == solo_bit else solo_bit
+                    with self.proc_lock:
+                        p = self.proc
+                    if p is not None and p.stdin is not None:
+                        try:
+                            p.stdin.write(bytes([ch]))
+                            p.stdin.flush()
+                        except Exception:
+                            pass
+                    ch_names = ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR", "TFL", "TFR"]
+                    self.status_msg = (
+                        f"SOLO Ch {idx + 1} ({ch_names[idx]})"
+                        if self.ch_mask == solo_bit
+                        else "All channels ON (1-10)"
+                    )
                 elif ch == ord("/"):
                     self.search_mode = True
         finally:
@@ -1370,6 +1470,10 @@ def main():
 
     if pl_path.lower().endswith((".m3u8", ".m3u")):
         tracks = parse_m3u8(pl_path)
+    elif pl_path.lower().endswith(".iso") and os.path.exists(pl_path):
+        tracks = parse_sacd_iso_tracks(pl_path, prefer_mc=(mode_flag != "--stereo"))
+        if not tracks:
+            tracks = [{"src": pl_path, "title": os.path.basename(pl_path)}]
     elif os.path.exists(pl_path) or pl_path.startswith(("http://", "https://")):
         tracks = [{"src": pl_path, "title": os.path.basename(pl_path)}]
     else:
