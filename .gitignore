@@ -4,3 +4,5 @@ __pycache__/
 build/
 .zig-cache/
 zig-out/
+apps/bel2-play/bel2-play
+apps/bel2-play/__pycache__/
