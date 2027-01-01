@@ -1357,7 +1357,19 @@ int main(int argc, char **argv) {
             }
             if (meter_ms > 0) m_samps += (uint64_t)hr_frame_samples;
             seq++;
-            while (!g_stop && (hdr->write_pos - hdr->read_pos) + hr_frame_bytes > hr_ring_size) usleep(2000);
+            uint64_t wait_start = now_us();
+            bool shm_timeout = false;
+            while (!g_stop && (hdr->write_pos - hdr->read_pos) + hr_frame_bytes > hr_ring_size) {
+                if (now_us() - wait_start > 2500000ULL) {
+                    fprintf(stderr, "[bel2-play] ERROR: SHM ring full >2.5s (terminal did not consume %s %dHz)\n",
+                        bel2_fmt_str, hires_rate);
+                    fflush(stderr);
+                    shm_timeout = true;
+                    break;
+                }
+                usleep(2000);
+            }
+            if (shm_timeout) break;
             size_t off = (size_t)(hdr->write_pos % hr_ring_size);
             size_t first = hr_ring_size - off;
             if (first >= hr_frame_bytes) {

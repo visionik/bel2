@@ -10,6 +10,7 @@ Usage:
 import base64
 from collections import deque
 import curses
+import hashlib
 import json
 import math
 import os
@@ -22,6 +23,7 @@ import sys
 import termios
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -754,23 +756,86 @@ class Bel2TuiPlayer:
         chunks.append("\x1b8")
         self.write_tty_raw("".join(chunks).encode("ascii"))
 
-    def fetch_art_async(self, url: str, gen: int):
+    def fetch_art_async(self, item: dict, gen: int):
+        url = item["src"]
         vid = extract_yt_id(url)
-        if not vid:
-            return
+        img_bytes = None
+        cache_dir = os.path.expanduser("~/.cache/bel2-tui/art")
+        cache_key = hashlib.sha1((item.get("album") or url).encode("utf-8", "replace")).hexdigest()[:16]
+        cache_png = os.path.join(cache_dir, f"{cache_key}.png")
+
         try:
-            img_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-            req = urllib.request.Request(img_url, headers={"User-Agent": "Vestty/1.0"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                jpg = resp.read()
+            if os.path.exists(cache_png) and os.path.getsize(cache_png) > 100:
+                with open(cache_png, "rb") as cf:
+                    png = cf.read()
+                if self.play_gen == gen:
+                    self.art_png_b64 = base64.b64encode(png).decode("ascii")
+                    self.art_drawn_gen = -1
+                return
+
+            if vid:
+                img_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                req = urllib.request.Request(img_url, headers={"User-Agent": "Vestty/1.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    img_bytes = resp.read()
+            elif os.path.exists(url):
+                # 1. Check for cover art image files alongside the SACD .iso / audio file
+                folder = os.path.dirname(os.path.abspath(url))
+                for cand in ("cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png", "front.png"):
+                    cp = os.path.join(folder, cand)
+                    if os.path.exists(cp) and os.path.getsize(cp) > 500:
+                        with open(cp, "rb") as cf:
+                            img_bytes = cf.read()
+                        break
+                if img_bytes is None:
+                    for fn in sorted(os.listdir(folder)):
+                        if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                            cp = os.path.join(folder, fn)
+                            if os.path.getsize(cp) > 500:
+                                with open(cp, "rb") as cf:
+                                    img_bytes = cf.read()
+                                break
+                # 2. Check for embedded JPEG in the SACD .iso Master TOC / IGL region (LSN 510..560)
+                if img_bytes is None and url.lower().endswith(".iso"):
+                    with open(url, "rb") as isof:
+                        isof.seek(510 * 2048)
+                        blob = isof.read(64 * 2048)
+                        j_start = blob.find(b"\xff\xd8\xff")
+                        if j_start >= 0:
+                            j_end = blob.find(b"\xff\xd9", j_start + 3)
+                            if j_end > j_start + 500:
+                                img_bytes = blob[j_start : j_end + 2]
+                # 3. Fallback: iTunes Search API by SACD album name
+                if img_bytes is None:
+                    alb = item.get("album") or os.path.splitext(os.path.basename(url))[0]
+                    q = urllib.parse.quote(alb)
+                    api_url = f"https://itunes.apple.com/search?term={q}&entity=album&limit=1"
+                    req = urllib.request.Request(api_url, headers={"User-Agent": "Vestty/1.0"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        data = json.loads(resp.read().decode("utf-8", "replace"))
+                    results = data.get("results") or []
+                    if results and results[0].get("artworkUrl100"):
+                        art_url = results[0]["artworkUrl100"].replace("100x100bb", "600x600bb")
+                        req2 = urllib.request.Request(art_url, headers={"User-Agent": "Vestty/1.0"})
+                        with urllib.request.urlopen(req2, timeout=5) as r2:
+                            img_bytes = r2.read()
+
+            if not img_bytes:
+                return
             p = subprocess.run(
                 ["ffmpeg", "-hide_banner", "-loglevel", "quiet", "-i", "pipe:0", "-vf", "scale=320:-1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
-                input=jpg,
+                input=img_bytes,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 timeout=6,
             )
             if p.returncode == 0 and len(p.stdout) > 100 and self.play_gen == gen:
+                try:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    with open(cache_png, "wb") as cf:
+                        cf.write(p.stdout)
+                except Exception:
+                    pass
                 self.art_png_b64 = base64.b64encode(p.stdout).decode("ascii")
                 self.art_drawn_gen = -1
         except Exception:
@@ -828,7 +893,7 @@ class Bel2TuiPlayer:
         self.status_msg = f"Loading: {item['title']}"
         self.src_info = "connecting..."
 
-        threading.Thread(target=self.fetch_art_async, args=(item["src"], gen), daemon=True).start()
+        threading.Thread(target=self.fetch_art_async, args=(item, gen), daemon=True).start()
 
         cmd = [
             self.bel2_bin,
