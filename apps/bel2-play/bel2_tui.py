@@ -175,6 +175,8 @@ def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
                 tracks.append({
                     "src": iso_path,
                     "title": f"[{area_tag}] {base_name} - {t_title}{dur_str}",
+                    "album": base_name,
+                    "area_tag": area_tag,
                     "sacd_track": ti + 1,
                 })
     except Exception:
@@ -587,6 +589,11 @@ class Bel2TuiPlayer:
         self.mc_only = mc_only
         self.extra_play_args = list(extra_play_args) if extra_play_args else []
         self.tracks = list(tracks)
+        self.albums = []  # list of {"album", "area_tag", "src", "count", "tracks"}
+        self.view_mode = "tracks"  # "albums" or "tracks"
+        self.selected_album = None  # when drilling into a single album from Albums view
+        self.album_cursor = 0
+        self.album_scroll = 0
         self.playlist_name = playlist_name
 
         # Load persisted user preferences from ~/.config/bel2-tui.json
@@ -657,8 +664,10 @@ class Bel2TuiPlayer:
         self.bel2_bin = os.path.expanduser("~/.local/bin/bel2-play")
         if not os.path.exists(self.bel2_bin):
             self.bel2_bin = "bel2-play"
-        if self.mc_only:
-            self.apply_filter()
+        self.apply_filter()
+        # Default to Albums view when browsing a multi-album SACD directory
+        if len(self.albums) > 1:
+            self.view_mode = "albums"
 
     def _load_config(self):
         try:
@@ -981,12 +990,37 @@ class Bel2TuiPlayer:
         base = self.all_tracks
         if self.mc_only:
             base = [t for t in base if ("[5.1" in t["title"] or "[5.0" in t["title"] or "[7.1" in t["title"])]
+        if self.selected_album:
+            base = [t for t in base if t.get("album") == self.selected_album]
         if not q:
             self.tracks = list(base)
         else:
             self.tracks = [t for t in base if q in t["title"].lower() or q in t["src"].lower()]
+
+        # Rebuild grouped albums list from (mc_only + search)-filtered all_tracks
+        alb_base = self.all_tracks
+        if self.mc_only:
+            alb_base = [t for t in alb_base if ("[5.1" in t["title"] or "[5.0" in t["title"] or "[7.1" in t["title"])]
+        groups = {}
+        order = []
+        for t in alb_base:
+            alb = t.get("album") or os.path.splitext(os.path.basename(t["src"]))[0]
+            if q and (q not in alb.lower() and q not in t["title"].lower()):
+                continue
+            if alb not in groups:
+                groups[alb] = {
+                    "album": alb,
+                    "area_tag": t.get("area_tag", ""),
+                    "src": t["src"],
+                    "tracks": [],
+                }
+                order.append(alb)
+            groups[alb]["tracks"].append(t)
+        self.albums = [groups[a] for a in order]
         self.cursor = 0
         self.scroll = 0
+        self.album_cursor = min(self.album_cursor, max(0, len(self.albums) - 1))
+        self.album_scroll = 0
 
     def _update_meters_and_centroid(self, now_m: float):
         target_t = now_m - (self.sync_delay_ms / 1000.0)
@@ -1083,28 +1117,52 @@ class Bel2TuiPlayer:
 
         if self.search_mode:
             stdscr.addnstr(1, 0, f" Filter: /{self.search_query}_  (Enter to apply, Esc to clear)".ljust(w), w, c_play)
+        elif self.view_mode == "albums":
+            stdscr.addnstr(1, 0, f" [ALBUMS: {len(self.albums)} discs] {self.playlist_name}  (Enter: open album, Tab: all tracks, f: MC-only, /: find)".ljust(w), w, c_dim)
+        elif self.selected_album:
+            stdscr.addnstr(1, 0, f" [ALBUM] {self.selected_album} ({len(self.tracks)} tracks)  (Tab/Backspace: back to albums)".ljust(w), w, c_dim)
         elif self.search_query:
             stdscr.addnstr(1, 0, f" Filter active: '{self.search_query}' ({len(self.tracks)} matches, / to edit)".ljust(w), w, c_dim)
         else:
-            stdscr.addnstr(1, 0, f" Playlist: {self.playlist_name}".ljust(w), w, c_dim)
+            stdscr.addnstr(1, 0, f" [TRACKS: {len(self.tracks)}] {self.playlist_name}  (Tab: albums view, f: MC-only)".ljust(w), w, c_dim)
 
-        if self.cursor < self.scroll:
-            self.scroll = self.cursor
-        elif self.cursor >= self.scroll + body_h:
-            self.scroll = self.cursor - body_h + 1
+        if self.view_mode == "albums":
+            if self.album_cursor < self.album_scroll:
+                self.album_scroll = self.album_cursor
+            elif self.album_cursor >= self.album_scroll + body_h:
+                self.album_scroll = self.album_cursor - body_h + 1
+            cur_play_src = self.tracks[self.playing_idx]["src"] if 0 <= self.playing_idx < len(self.tracks) else ""
+            for i in range(body_h):
+                ai = self.album_scroll + i
+                y = body_top + i
+                if ai >= len(self.albums):
+                    break
+                al = self.albums[ai]
+                is_cur = (ai == self.album_cursor)
+                is_playing = (al["src"] == cur_play_src and cur_play_src != "")
+                tag_s = f"[{al['area_tag']}] " if al["area_tag"] else ""
+                prefix = " > " if is_playing else f"{ai + 1:3d}. "
+                line = (f"{prefix}{tag_s}{al['album']} ({len(al['tracks'])} tr)").ljust(left_w)
+                attr = c_sel if is_cur else (c_play if is_playing else 0)
+                stdscr.addnstr(y, 0, line, left_w, attr)
+        else:
+            if self.cursor < self.scroll:
+                self.scroll = self.cursor
+            elif self.cursor >= self.scroll + body_h:
+                self.scroll = self.cursor - body_h + 1
 
-        for i in range(body_h):
-            ti = self.scroll + i
-            y = body_top + i
-            if ti >= len(self.tracks):
-                break
-            tr = self.tracks[ti]
-            is_cur = (ti == self.cursor)
-            is_playing = (ti == self.playing_idx)
-            prefix = " > " if is_playing else f"{ti + 1:2d}. "
-            line = (prefix + tr["title"]).ljust(left_w)
-            attr = c_sel if is_cur else (c_play if is_playing else 0)
-            stdscr.addnstr(y, 0, line, left_w, attr)
+            for i in range(body_h):
+                ti = self.scroll + i
+                y = body_top + i
+                if ti >= len(self.tracks):
+                    break
+                tr = self.tracks[ti]
+                is_cur = (ti == self.cursor)
+                is_playing = (ti == self.playing_idx)
+                prefix = " > " if is_playing else f"{ti + 1:2d}. "
+                line = (prefix + tr["title"]).ljust(left_w)
+                attr = c_sel if is_cur else (c_play if is_playing else 0)
+                stdscr.addnstr(y, 0, line, left_w, attr)
 
         now_m = time.monotonic()
         # Query Vestty BEL2 a=k clock 1.2s after track start and every 4s thereafter
@@ -1284,7 +1342,7 @@ class Bel2TuiPlayer:
                         lfe_attr = c_bar_hi if self.db_disp[3] >= -6.0 else (c_bar_mid if e_lfe > 0.45 else c_bar_lo if lfe_fill > 0 else c_dim)
                         stdscr.addnstr(radar_y + 8, ox + 2, f"SUB [{lfe_bar}] {int(round(self.db_disp[3])):3d}dB", right_w - 4, lfe_attr)
 
-        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:All o:OutFmt f:MC h:Peak c:Ch e:EQ [/]:Sync q:Quit "
+        footer = " Enter:Open/Play Tab:Albums/Tracks 1-0:Mute !):Solo A:All o:Out f:MC h:Peak x:ClrPk c:Ch e:EQ q:Quit "
         stdscr.addnstr(h - 1, 0, footer.ljust(w), w - 1, c_hdr)
         stdscr.noutrefresh()
         with self.tty_lock:
@@ -1338,7 +1396,7 @@ class Bel2TuiPlayer:
         curses.init_pair(5, curses.COLOR_YELLOW, -1)
         curses.init_pair(6, curses.COLOR_RED, -1)
 
-        if self.tracks:
+        if self.tracks and self.view_mode != "albums":
             self.start_track(0)
 
         try:
@@ -1369,19 +1427,56 @@ class Bel2TuiPlayer:
 
                 if ch in (ord("q"), ord("Q"), 3):
                     break
+                elif ch == 9:  # Tab: toggle Albums vs Tracks view
+                    if self.view_mode == "albums":
+                        self.selected_album = None
+                        self.view_mode = "tracks"
+                        self.apply_filter()
+                    else:
+                        self.selected_album = None
+                        self.view_mode = "albums"
+                        self.apply_filter()
+                elif ch in (curses.KEY_BACKSPACE, 127, 8) and self.selected_album:
+                    self.selected_album = None
+                    self.view_mode = "albums"
+                    self.apply_filter()
                 elif ch in (curses.KEY_DOWN, ord("j")):
-                    if self.tracks:
+                    if self.view_mode == "albums":
+                        if self.albums:
+                            self.album_cursor = min(len(self.albums) - 1, self.album_cursor + 1)
+                    elif self.tracks:
                         self.cursor = min(len(self.tracks) - 1, self.cursor + 1)
                 elif ch in (curses.KEY_UP, ord("k")):
-                    self.cursor = max(0, self.cursor - 1)
+                    if self.view_mode == "albums":
+                        self.album_cursor = max(0, self.album_cursor - 1)
+                    else:
+                        self.cursor = max(0, self.cursor - 1)
                 elif ch == curses.KEY_NPAGE:
-                    if self.tracks:
+                    if self.view_mode == "albums":
+                        if self.albums:
+                            self.album_cursor = min(len(self.albums) - 1, self.album_cursor + 10)
+                    elif self.tracks:
                         self.cursor = min(len(self.tracks) - 1, self.cursor + 10)
                 elif ch == curses.KEY_PPAGE:
-                    self.cursor = max(0, self.cursor - 10)
+                    if self.view_mode == "albums":
+                        self.album_cursor = max(0, self.album_cursor - 10)
+                    else:
+                        self.cursor = max(0, self.cursor - 10)
                 elif ch in (10, 13):
-                    if self.tracks:
+                    if self.view_mode == "albums":
+                        if 0 <= self.album_cursor < len(self.albums):
+                            self.selected_album = self.albums[self.album_cursor]["album"]
+                            self.view_mode = "tracks"
+                            self.apply_filter()
+                            if self.tracks:
+                                self.start_track(0)
+                    elif self.tracks:
                         self.start_track(self.cursor)
+                elif ch in (ord("x"), ord("X")):
+                    self.peak_db = [-60.0] * 8
+                    self.eq_peak = [0.0] * 16
+                    self.clipped = [False] * 8
+                    self.status_msg = "Sticky peaks cleared"
                 elif ch in (ord(" "), ord("p"), ord("P")):
                     self.paused = not self.paused
                     self.send_bel2_ctrl()
