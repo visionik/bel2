@@ -491,9 +491,8 @@ static uint32_t sacd_u32be(const uint8_t *p) {
 
 static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask);
 
-/* Fork a streaming SACD .iso -> DSDIFF (.dff) -> ffmpeg -> 48kHz s16le PCM pipeline.
- * Supports BOTH raw DSD64 (88+ stereo discs) and lossless DST (all 5.1 MC + 2ch DST discs),
- * 2048/2064 sectors, and exact --sacd-track N seeking via SACDTRL1. */
+/* Demux a single SACD .iso track (raw DSD64 or lossless 5.1/2.0 DST) into a temporary
+ * seekable DSDIFF (.dff) and stream 48 kHz s16le PCM from ffmpeg (auto-unlinks temp .dff). */
 static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sacd_track,
                                     int *out_ch, const char *eq_arg, bool debug) {
     FILE *fp = fopen(iso_path, "rb");
@@ -535,12 +534,14 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
     uint32_t tr_start = sacd_u32be(sec + pay_off + 72);
     uint32_t tr_end   = sacd_u32be(sec + pay_off + 76);
 
-    if (sacd_track > 0 && sacd_track <= tr_count) {
+    /* Default to track 1 if --sacd-track not specified so demux is fast (<0.2s) */
+    int target_tr = (sacd_track > 0 && sacd_track <= tr_count) ? sacd_track : 1;
+    if (target_tr <= tr_count) {
         uint8_t trl[2064];
         if (fseeko(fp, (off_t)(area_lsn + 1) * sec_size, SEEK_SET) == 0 &&
             fread(trl, 1, (size_t)sec_size, fp) == (size_t)sec_size &&
             memcmp(trl + pay_off, "SACDTRL1", 8) == 0) {
-            int ti = sacd_track - 1;
+            int ti = target_tr - 1;
             uint32_t ts = sacd_u32be(trl + pay_off + 8 + ti * 4);
             uint32_t tl = sacd_u32be(trl + pay_off + 8 + 255 * 4 + ti * 4);
             if (ts > 0 && tl > 0) {
@@ -550,7 +551,6 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
         }
     }
 
-    /* Probe first audio sector for DST vs raw DSD */
     bool is_dst = false;
     if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0 &&
         fread(sec, 1, (size_t)sec_size, fp) == (size_t)sec_size) {
@@ -559,176 +559,187 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
     if (debug) {
         fprintf(stderr, "[bel2-play] src: SACD %s (%dch %s) | track %d/%d | LSN %u..%u\n",
             is_mc ? "5.1 MC" : "2.0 Stereo", ch, is_dst ? "DST lossless" : "raw DSD64",
-            sacd_track > 0 ? sacd_track : 1, tr_count, (unsigned)tr_start, (unsigned)tr_end);
+            target_tr, tr_count, (unsigned)tr_start, (unsigned)tr_end);
         fflush(stderr);
     }
     *out_ch = (ch >= 5) ? 6 : 2;
 
-    int to_ff[2], from_ff[2];
-    if (pipe(to_ff) != 0) { fclose(fp); return NULL; }
-    if (pipe(from_ff) != 0) { close(to_ff[0]); close(to_ff[1]); fclose(fp); return NULL; }
-
-    /* Child 1: ffmpeg reading streaming DSDIFF from to_ff[0] -> 48kHz s16le PCM to from_ff[1] */
-    pid_t ff_pid = fork();
-    if (ff_pid == 0) {
-        dup2(to_ff[0], STDIN_FILENO);
-        dup2(from_ff[1], STDOUT_FILENO);
-        close(to_ff[0]); close(to_ff[1]);
-        close(from_ff[0]); close(from_ff[1]);
+    char dff_path[128];
+    snprintf(dff_path, sizeof(dff_path), "/tmp/bel2_sacd_%d_%d.dff", (int)getpid(), target_tr);
+    FILE *out = fopen(dff_path, "wb");
+    if (!out) {
+        perror("fopen temp dff");
         fclose(fp);
-        char ff_cmd[1024];
-        const char *ac_arg = (*out_ch == 6) ? "-ac 6 -channel_layout 5.1" : "-ac 2";
-        const char *vol_filter = (eq_arg && eq_arg[0]) ? eq_arg : "-af \"volume=+6dB\"";
-        snprintf(ff_cmd, sizeof(ff_cmd),
-            "exec ffmpeg -hide_banner -loglevel fatal -f iff -i pipe:0 -vn %s -f s16le -ar 48000 %s - 2>/dev/null",
-            vol_filter, ac_arg);
-        execl("/bin/sh", "sh", "-c", ff_cmd, (char *)NULL);
-        _exit(127);
+        return NULL;
     }
 
-    /* Child 2: ScarletBook ISO sector demuxer -> DSDIFF (.dff) stream into to_ff[1] */
-    pid_t dmx_pid = fork();
-    if (dmx_pid == 0) {
-        signal(SIGPIPE, SIG_DFL);
-        close(to_ff[0]);
-        close(from_ff[0]);
-        close(from_ff[1]);
-        FILE *out = fdopen(to_ff[1], "wb");
-        if (!out) _exit(1);
+    const uint8_t ch_ids_2[8]  = "SLFTSRGT";
+    const uint8_t ch_ids_5[20] = "MLFTMRGTC   LS  RS  ";
+    const uint8_t ch_ids_6[24] = "MLFTMRGTC   LFE LS  RS  ";
+    const uint8_t *ch_ids = (ch == 2) ? ch_ids_2 : ((ch == 5) ? ch_ids_5 : ch_ids_6);
+    size_t ch_ids_len = (size_t)ch * 4;
 
-        /* Write streaming DSDIFF header (large 64-bit placeholder sizes for streaming pipe) */
-        const uint8_t ch_ids_2[8]  = "SLFTSRGT";
-        const uint8_t ch_ids_5[20] = "MLFTMRGTC   LS  RS  ";
-        const uint8_t ch_ids_6[24] = "MLFTMRGTC   LFE LS  RS  ";
-        const uint8_t *ch_ids = (ch == 2) ? ch_ids_2 : ((ch == 5) ? ch_ids_5 : ch_ids_6);
-        size_t ch_ids_len = (size_t)ch * 4;
-
-        uint8_t prop[128];
-        size_t po = 0;
-        memcpy(prop + po, "SND ", 4); po += 4;
-        /* FS chunk */
-        memcpy(prop + po, "FS  ", 4); po += 4;
-        uint8_t u64_4[8] = {0,0,0,0,0,0,0,4};
-        memcpy(prop + po, u64_4, 8); po += 8;
-        uint32_t fs_be = htonl(2822400);
-        memcpy(prop + po, &fs_be, 4); po += 4;
-        /* CHNL chunk */
-        memcpy(prop + po, "CHNL", 4); po += 4;
-        uint64_t chnl_sz = 2 + ch_ids_len;
-        for (int b = 7; b >= 0; b--) prop[po++] = (uint8_t)((chnl_sz >> (b * 8)) & 0xFF);
-        prop[po++] = 0; prop[po++] = (uint8_t)ch;
-        memcpy(prop + po, ch_ids, ch_ids_len); po += ch_ids_len;
-        /* CMPR chunk */
-        memcpy(prop + po, "CMPR", 4); po += 4;
-        uint8_t cmpr_sz[8] = {0,0,0,0,0,0,0,19};
-        memcpy(prop + po, cmpr_sz, 8); po += 8;
-        if (is_dst) {
-            memcpy(prop + po, "DST ", 4); po += 4;
-            prop[po++] = 14;
-            memcpy(prop + po, "DST Encoded   ", 14); po += 14;
-            prop[po++] = 0; /* pad to even */
-        } else {
-            memcpy(prop + po, "DSD ", 4); po += 4;
-            prop[po++] = 14;
-            memcpy(prop + po, "not compressed", 14); po += 14;
-            prop[po++] = 0; /* pad to even */
-        }
-
-        uint8_t big_sz[8] = {0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00}; /* ~32 GB streaming sentinel */
-        fwrite("FRM8", 1, 4, out); fwrite(big_sz, 1, 8, out); fwrite("DSD ", 1, 4, out);
-        fwrite("FVER", 1, 4, out); fwrite(u64_4, 1, 8, out);
-        uint8_t ver[4] = {1, 5, 0, 0}; fwrite(ver, 1, 4, out);
-        fwrite("PROP", 1, 4, out);
-        for (int b = 7; b >= 0; b--) fputc((int)((po >> (b * 8)) & 0xFF), out);
-        fwrite(prop, 1, po, out);
-
-        if (is_dst) {
-            fwrite("DST ", 1, 4, out); fwrite(big_sz, 1, 8, out);
-            uint8_t frte[20] = {'F','R','T','E', 0,0,0,0,0,0,0,6, 0x00,0x10,0x00,0x00, 0,75};
-            fwrite(frte, 1, 18, out);
-            uint8_t *fbuf = (uint8_t *)malloc(131072);
-            size_t flen = 0;
-            bool seen_start = false;
-            if (fbuf && fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
-                for (uint32_t lsn = tr_start; lsn <= tr_end; lsn++) {
-                    if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
-                    uint8_t h = sec[pay_off];
-                    int n_pkts = (h >> 5) & 0x07;
-                    int n_frms = (h >> 2) & 0x07;
-                    bool sec_dst = (h & 0x01) != 0;
-                    int off = pay_off + 1;
-                    uint16_t pinfo[8];
-                    for (int pi = 0; pi < n_pkts; pi++) {
-                        pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
-                        off += 2;
-                    }
-                    off += n_frms * (sec_dst ? 4 : 3);
-                    for (int pi = 0; pi < n_pkts; pi++) {
-                        bool fstart = (pinfo[pi] & 0x8000) != 0;
-                        int dtype = (pinfo[pi] >> 11) & 0x07;
-                        int plen = pinfo[pi] & 0x07FF;
-                        if (off + plen > sec_size) plen = sec_size - off;
-                        if (dtype == 2 && plen > 0) {
-                            if (fstart) {
-                                if (seen_start && flen > 0) {
-                                    fwrite("DSTF", 1, 4, out);
-                                    for (int b = 7; b >= 0; b--) fputc((int)((flen >> (b * 8)) & 0xFF), out);
-                                    fwrite(fbuf, 1, flen, out);
-                                    if (flen & 1) fputc(0, out);
-                                    fflush(out);
-                                }
-                                flen = 0;
-                                seen_start = true;
-                            }
-                            if (seen_start && flen + (size_t)plen <= 131072) {
-                                memcpy(fbuf + flen, sec + off, (size_t)plen);
-                                flen += (size_t)plen;
-                            }
-                        }
-                        off += plen;
-                    }
-                }
-            }
-            free(fbuf);
-        } else {
-            fwrite("DSD ", 1, 4, out); fwrite(big_sz, 1, 8, out);
-            if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
-                for (uint32_t lsn = tr_start; lsn <= tr_end; lsn++) {
-                    if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
-                    uint8_t h = sec[pay_off];
-                    int n_pkts = (h >> 5) & 0x07;
-                    int n_frms = (h >> 2) & 0x07;
-                    int off = pay_off + 1;
-                    uint16_t pinfo[8];
-                    for (int pi = 0; pi < n_pkts; pi++) {
-                        pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
-                        off += 2;
-                    }
-                    off += n_frms * 3;
-                    for (int pi = 0; pi < n_pkts; pi++) {
-                        int dtype = (pinfo[pi] >> 11) & 0x07;
-                        int plen = pinfo[pi] & 0x07FF;
-                        if (off + plen > sec_size) plen = sec_size - off;
-                        if (dtype == 2 && plen > 0) {
-                            fwrite(sec + off, 1, (size_t)plen, out);
-                        }
-                        off += plen;
-                    }
-                }
-            }
-        }
-        fclose(out);
-        fclose(fp);
-        _exit(0);
+    uint8_t prop[128];
+    size_t po = 0;
+    memcpy(prop + po, "SND ", 4); po += 4;
+    memcpy(prop + po, "FS  ", 4); po += 4;
+    uint8_t u64_4[8] = {0,0,0,0,0,0,0,4};
+    memcpy(prop + po, u64_4, 8); po += 8;
+    uint32_t fs_be = htonl(2822400);
+    memcpy(prop + po, &fs_be, 4); po += 4;
+    memcpy(prop + po, "CHNL", 4); po += 4;
+    uint64_t chnl_sz = 2 + ch_ids_len;
+    for (int b = 7; b >= 0; b--) prop[po++] = (uint8_t)((chnl_sz >> (b * 8)) & 0xFF);
+    prop[po++] = 0; prop[po++] = (uint8_t)ch;
+    memcpy(prop + po, ch_ids, ch_ids_len); po += ch_ids_len;
+    memcpy(prop + po, "CMPR", 4); po += 4;
+    uint8_t cmpr_sz[8] = {0,0,0,0,0,0,0,19};
+    memcpy(prop + po, cmpr_sz, 8); po += 8;
+    if (is_dst) {
+        memcpy(prop + po, "DST ", 4); po += 4;
+        prop[po++] = 14;
+        memcpy(prop + po, "DST Encoded   ", 14); po += 14;
+        prop[po++] = 0;
+    } else {
+        memcpy(prop + po, "DSD ", 4); po += 4;
+        prop[po++] = 14;
+        memcpy(prop + po, "not compressed", 14); po += 14;
+        prop[po++] = 0;
     }
 
+    uint8_t zero8[8] = {0};
+    fwrite("FRM8", 1, 4, out);
+    off_t frm8_sz_pos = ftello(out);
+    fwrite(zero8, 1, 8, out);
+    fwrite("DSD ", 1, 4, out);
+    fwrite("FVER", 1, 4, out); fwrite(u64_4, 1, 8, out);
+    uint8_t ver[4] = {1, 5, 0, 0}; fwrite(ver, 1, 4, out);
+    fwrite("PROP", 1, 4, out);
+    for (int b = 7; b >= 0; b--) fputc((int)((po >> (b * 8)) & 0xFF), out);
+    fwrite(prop, 1, po, out);
+
+    off_t data_sz_pos = 0;
+    off_t frte_cnt_pos = 0;
+    uint64_t data_bytes = 0;
+    uint32_t dst_frames = 0;
+
+    if (is_dst) {
+        fwrite("DST ", 1, 4, out);
+        data_sz_pos = ftello(out);
+        fwrite(zero8, 1, 8, out);
+        uint8_t frte_hdr[12] = {'F','R','T','E', 0,0,0,0,0,0,0,6};
+        fwrite(frte_hdr, 1, 12, out);
+        frte_cnt_pos = ftello(out);
+        uint8_t frte_body[6] = {0,0,0,0, 0,75};
+        fwrite(frte_body, 1, 6, out);
+        data_bytes = 18;
+
+        uint8_t *fbuf = (uint8_t *)malloc(131072);
+        size_t flen = 0;
+        bool seen_start = false;
+        if (fbuf && fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
+            for (uint32_t lsn = tr_start; lsn <= tr_end && !g_stop; lsn++) {
+                if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
+                uint8_t h = sec[pay_off];
+                int n_pkts = (h >> 5) & 0x07;
+                int n_frms = (h >> 2) & 0x07;
+                bool sec_dst = (h & 0x01) != 0;
+                int off = pay_off + 1;
+                uint16_t pinfo[8];
+                for (int pi = 0; pi < n_pkts; pi++) {
+                    pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
+                    off += 2;
+                }
+                off += n_frms * (sec_dst ? 4 : 3);
+                for (int pi = 0; pi < n_pkts; pi++) {
+                    bool fstart = (pinfo[pi] & 0x8000) != 0;
+                    int dtype = (pinfo[pi] >> 11) & 0x07;
+                    int plen = pinfo[pi] & 0x07FF;
+                    if (off + plen > sec_size) plen = sec_size - off;
+                    if (dtype == 2 && plen > 0) {
+                        if (fstart) {
+                            if (seen_start && flen > 0) {
+                                fwrite("DSTF", 1, 4, out);
+                                for (int b = 7; b >= 0; b--) fputc((int)((flen >> (b * 8)) & 0xFF), out);
+                                fwrite(fbuf, 1, flen, out);
+                                data_bytes += 12 + flen;
+                                if (flen & 1) { fputc(0, out); data_bytes += 1; }
+                                dst_frames++;
+                            }
+                            flen = 0;
+                            seen_start = true;
+                        }
+                        if (seen_start && flen + (size_t)plen <= 131072) {
+                            memcpy(fbuf + flen, sec + off, (size_t)plen);
+                            flen += (size_t)plen;
+                        }
+                    }
+                    off += plen;
+                }
+            }
+            if (seen_start && flen > 0) {
+                fwrite("DSTF", 1, 4, out);
+                for (int b = 7; b >= 0; b--) fputc((int)((flen >> (b * 8)) & 0xFF), out);
+                fwrite(fbuf, 1, flen, out);
+                data_bytes += 12 + flen;
+                if (flen & 1) { fputc(0, out); data_bytes += 1; }
+                dst_frames++;
+            }
+        }
+        free(fbuf);
+    } else {
+        fwrite("DSD ", 1, 4, out);
+        data_sz_pos = ftello(out);
+        fwrite(zero8, 1, 8, out);
+        if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
+            for (uint32_t lsn = tr_start; lsn <= tr_end && !g_stop; lsn++) {
+                if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
+                uint8_t h = sec[pay_off];
+                int n_pkts = (h >> 5) & 0x07;
+                int n_frms = (h >> 2) & 0x07;
+                int off = pay_off + 1;
+                uint16_t pinfo[8];
+                for (int pi = 0; pi < n_pkts; pi++) {
+                    pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
+                    off += 2;
+                }
+                off += n_frms * 3;
+                for (int pi = 0; pi < n_pkts; pi++) {
+                    int dtype = (pinfo[pi] >> 11) & 0x07;
+                    int plen = pinfo[pi] & 0x07FF;
+                    if (off + plen > sec_size) plen = sec_size - off;
+                    if (dtype == 2 && plen > 0) {
+                        fwrite(sec + off, 1, (size_t)plen, out);
+                        data_bytes += (uint64_t)plen;
+                    }
+                    off += plen;
+                }
+            }
+        }
+    }
+
+    /* Patch exact 64-bit chunk sizes and FRTE frame count */
+    off_t end_pos = ftello(out);
+    uint64_t frm8_sz = (uint64_t)(end_pos - 12);
+    fseeko(out, frm8_sz_pos, SEEK_SET);
+    for (int b = 7; b >= 0; b--) fputc((int)((frm8_sz >> (b * 8)) & 0xFF), out);
+    fseeko(out, data_sz_pos, SEEK_SET);
+    for (int b = 7; b >= 0; b--) fputc((int)((data_bytes >> (b * 8)) & 0xFF), out);
+    if (is_dst && frte_cnt_pos > 0) {
+        uint32_t fc_be = htonl(dst_frames);
+        fseeko(out, frte_cnt_pos, SEEK_SET);
+        fwrite(&fc_be, 1, 4, out);
+    }
+    fclose(out);
     fclose(fp);
-    close(to_ff[0]);
-    close(to_ff[1]);
-    close(from_ff[1]);
-    (void)ff_pid;
-    (void)dmx_pid;
-    return fdopen(from_ff[0], "rb");
+
+    const char *ac_arg = (*out_ch == 6) ? "-ac 6 -channel_layout 5.1" : "-ac 2";
+    const char *vol_filter = (eq_arg && eq_arg[0]) ? eq_arg : "-af \"volume=+6dB\"";
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+        "ffmpeg -hide_banner -loglevel fatal -i '%s' -vn %s -f s16le -ar 48000 %s - 2>/dev/null; rm -f '%s'",
+        dff_path, vol_filter, ac_arg, dff_path);
+    return popen(cmd, "r");
 }
 
 static void send_ctrl_state(uint32_t stream_id, float gain, bool muted, bool paused) {
@@ -1139,7 +1150,7 @@ int main(int argc, char **argv) {
             in_fp = open_sacd_iso_pcm_pipe(input_src, sacd_prefer_mc || (surround_ch >= 6),
                 sacd_track, &sacd_ch, sacd_eq, debug);
             if (!in_fp) goto track_advance;
-            using_fclose = true;
+            using_popen = true;
             eff_surround_ch = (sacd_ch == 6) ? 6 : 0;
             (void)dsd_hq;
         } else if (yt_url) {
