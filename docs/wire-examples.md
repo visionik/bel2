@@ -36,6 +36,16 @@ T -> C: \x1b_Ai=10,T=18500,B=41,U=0,D=0;OK\x1b\\
 C -> T: \x1b_Aa=c,i=10,q=2\x1b\\
 ```
 
+### 2.1 Experimental Per-Stream Position Hint
+
+With `--pos 1,0,0`, `bel2-play` can emit this direct stereo open:
+
+```text
+C -> T: \x1b_Aa=o,i=10,d=out,f=opus,r=48000,c=2,l=60,g=1.00,X=1.00,Y=0.00,Z=0.00,t=d,q=2\x1b\\
+```
+
+`X`, `Y` and `Z` are floats describing a single position hint for the stream, not multiple objects. Terminals **MAY** ignore them; the reference terminal does not parse or render them today.
+
 ---
 
 ## 3. Cached One-Shot UI Sound Effect (`a=t` + `a=u`)
@@ -92,6 +102,20 @@ T -> C: \x1b_Ai=10,t=s,r=48000,c=2;OK\x1b\\
 # On exit:
 C -> T: \x1b_Aa=c,i=10,q=2\x1b\\
 ```
+
+### 5.1 Hi-Res PCM and DoP Sender Opens (Optional)
+
+These opens follow `bel2-play`'s hi-res SHM path. Each uses a 192-byte header plus a 4194304-byte ring (`S=4194496`). `<base64-shm-name>` is a placeholder for the base64-encoded POSIX SHM name (`/b2h<pid>`), not literal wire bytes. The current Zig reference terminal and reference codecs reject `s24le` and `dop`; these examples require a receiver supporting the optional format.
+
+```text
+# Hi-res stereo PCM: signed 24-bit little-endian, 3 bytes/sample
+C -> T: \x1b_Aa=o,i=10,d=out,f=s24le,r=192000,c=2,y=stereo,g=1.00,t=s,S=4194496,q=2;<base64-shm-name>\x1b\\
+
+# DoP v1.1: DSD64 in 24-bit samples at 176400 Hz, gain forced to 1.00
+C -> T: \x1b_Aa=o,i=10,d=out,f=dop,r=176400,c=2,y=stereo,g=1.00,t=s,S=4194496,q=2;<base64-shm-name>\x1b\\
+```
+
+DoP **MUST** reach a DoP-capable DAC bit-exact, with no gain, mixing, resampling, dithering or muting. The sender disables channel muting on this path. Known sender bug: the SHM header `format` is written as `s16le` for both opens above; the `a=o` `f=` key is authoritative.
 
 ---
 

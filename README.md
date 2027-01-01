@@ -16,7 +16,9 @@ Audio is the last missing primitive. Without it:
 - **CLI AI voice agents**, dictation tools, and remote push-to-talk workflows cannot use your local microphone or play low-latency speech over SSH without separate WebRTC or PulseAudio tunnels.
 - TUI apps and widgets are still stuck with the 1963 ASCII bell (`\x07`).
 
-`BEL2` (`ESC _ A`) brings **1-way playback**, **cached one-shot SFX**, **2-way full-duplex voice with terminal-side AEC**, **timed subtitles / live captions**, **optional multi-channel (`5.1` / `7.1` / `foa` / `discrete`)**, **A/V lip-sync clocks**, and **zero-copy local POSIX SHM ring buffers** to the terminal — while staying **5.4 KB/s** for speech and **17.4 KB/s** for stereo music over SSH via Opus.
+`BEL2` (`ESC _ A`) brings **1-way playback**, **cached one-shot SFX**, **2-way full-duplex voice with terminal-side AEC**, **timed subtitles / live captions**, **optional multi-channel (`5.1` / `7.1` / `foa` / `discrete`)**, **A/V lip-sync clocks**, and **zero-copy local POSIX SHM ring buffers** to the terminal, while staying **5.4 KB/s** for speech and **17.4 KB/s** for stereo music over SSH via Opus. The sender also emits **optional hi-res PCM (`s24le`, up to 384 kHz over SHM)** and **DSD64 sources via DoP v1.1** (`f=dop`, 24-bit samples at 176.4 kHz, bit-exact output to a DoP-capable DAC). The current reference terminal and codecs reject `s24le` and `dop`.
+
+DSD is a source format in `bel2-play`: SACD ScarletBook `.iso` (raw DSD64 or lossless DST, stereo and 5.1 areas), plus `.dsf`/`.dff`. Only DSD64 (2.8224 MHz) is handled. `--dsd-out pcm` decodes to PCM via ffmpeg or the optional Verin `libvest_audio` DSD64-to-`s24le` 256-tap FIR engine (`--dsd-engine verin`); `--dsd-out dop` packs DSD64 into DoP, forces gain to 1.0 and disables channel muting to preserve the markers. Native DSD on the wire and DSD128/256/512 are not defined.
 
 ## Architecture
 
@@ -81,7 +83,7 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 | Action (`a=`) | Direction | Purpose |
 |---|---|---|
 | `q` | Client → Term | Capability query (pair with `CSI c` DA1 sentinel for instant fallback) |
-| `o` | Client → Term | Open stream (`d=out\|in\|duplex`, `f=opus\|s16le\|f32le`, `r=48000`, `c=1..8`, `y=layout`, `t=d\|s`) |
+| `o` | Client → Term | Open stream (`d=out\|in\|duplex`, `f=opus\|s16le\|f32le\|s24le\|dop` (`s24le`/`dop` optional), `r=48000`, `c=1..8`, `y=layout`, `t=d\|s`) |
 | `w` | Client → Term | Write playback audio frame (`i=id`, `n=seq`, `T=pts_us`, `m=0\|1`) |
 | `r` | Term → Client | Captured mic frame on `stdin` (`i=id`, `n=seq`, `T=pts_us`, `L=rms_level`, `V=vad`) |
 | `s` | Bidirectional | Timed subtitle / live caption cue (`i=id`, `n=cue_id`, `T=pts_us`, `D=dur_ms`, `F=0\|1`, `l=lang`, `k=speaker`) |
@@ -100,6 +102,8 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 | MAME / `ffplay` Stereo (96 kbps) | `opus` | 240 B | ~348 B | **17.4 KB/s** (<1% of 1080p video) |
 | 5.1 Surround Media (256 kbps, optional) | `opus` (`c=6,y=5.1`) | 640 B | ~885 B | **44.3 KB/s** (RFC 7845 multistream) |
 | Local Uncompressed 48 kHz Stereo/7.1 | `s16le` (`t=s` SHM) | 3.8–15.4 KB | **0 B** (ring buffer) | **0 KB/s PTY** (<5 ms latency) |
+| Local Hi-Res 192 kHz Stereo (optional) | `s24le` (`t=s` SHM) | 23,040 B | **0 B** (ring buffer) | **0 KB/s PTY**; 192000 * 3 * 2 = **1152 KB/s local SHM**, not SSH |
+| Local DoP DSD64 Stereo (optional) | `dop` (`t=s` SHM) | 21,168 B | **0 B** (ring buffer) | **0 KB/s PTY**; 176400 * 3 * 2 = **1058.4 KB/s local SHM**, not SSH |
 | Uncompressed 48 kHz Stereo Inline | `s16le` (`t=d`) | 3,840 B | ~5,150 B | 257 KB/s (2 chunks) |
 
 ## Repository Layout
