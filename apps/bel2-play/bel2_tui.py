@@ -571,8 +571,9 @@ class KittyVizRenderer:
 
 
 class Bel2TuiPlayer:
-    def __init__(self, tracks, mode_flag=None, playlist_name="playlist.m3u8", force_ascii=False):
+    def __init__(self, tracks, mode_flag=None, playlist_name="playlist.m3u8", force_ascii=False, mc_only=False):
         self.all_tracks = list(tracks)
+        self.mc_only = mc_only
         self.tracks = list(tracks)
         self.playlist_name = playlist_name
 
@@ -643,6 +644,8 @@ class Bel2TuiPlayer:
         self.bel2_bin = os.path.expanduser("~/.local/bin/bel2-play")
         if not os.path.exists(self.bel2_bin):
             self.bel2_bin = "bel2-play"
+        if self.mc_only:
+            self.apply_filter()
 
     def _load_config(self):
         try:
@@ -957,10 +960,13 @@ class Bel2TuiPlayer:
 
     def apply_filter(self):
         q = self.search_query.strip().lower()
+        base = self.all_tracks
+        if self.mc_only:
+            base = [t for t in base if ("[5.1" in t["title"] or "[5.0" in t["title"] or "[7.1" in t["title"])]
         if not q:
-            self.tracks = list(self.all_tracks)
+            self.tracks = list(base)
         else:
-            self.tracks = [t for t in self.all_tracks if q in t["title"].lower() or q in t["src"].lower()]
+            self.tracks = [t for t in base if q in t["title"].lower() or q in t["src"].lower()]
         self.cursor = 0
         self.scroll = 0
 
@@ -1039,6 +1045,8 @@ class Bel2TuiPlayer:
         state_lbl = "PAUSED" if self.paused else ("PLAYING" if self.playing_idx >= 0 else "IDLE")
         viz_lbl = "GPU" if self.use_kitty_viz else "TUI"
         flags = []
+        if self.mc_only:
+            flags.append("MC-ONLY")
         if self.repeat_one:
             flags.append("LOOP")
         if self.muted:
@@ -1257,7 +1265,7 @@ class Bel2TuiPlayer:
                         lfe_attr = c_bar_hi if self.db_disp[3] >= -6.0 else (c_bar_mid if e_lfe > 0.45 else c_bar_lo if lfe_fill > 0 else c_dim)
                         stdscr.addnstr(radar_y + 8, ox + 2, f"SUB [{lfe_bar}] {int(round(self.db_disp[3])):3d}dB", right_w - 4, lfe_attr)
 
-        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:All h:PeakHold c:Ch e:EQ [/]:Sync a:Sync q:Quit "
+        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:All f:MC-Only h:Peak c:Ch e:EQ [/]:Sync q:Quit "
         stdscr.addnstr(h - 1, 0, footer.ljust(w), w - 1, c_hdr)
         stdscr.noutrefresh()
         with self.tty_lock:
@@ -1392,6 +1400,10 @@ class Bel2TuiPlayer:
                     self.sticky_peaks = not self.sticky_peaks
                     self.save_config()
                     self.status_msg = "Peak hold: STICKY (per song)" if self.sticky_peaks else "Peak hold: DECAY"
+                elif ch in (ord("f"), ord("F")):
+                    self.mc_only = not self.mc_only
+                    self.apply_filter()
+                    self.status_msg = f"Filter: {'Multichannel 5.1/5.0 ONLY' if self.mc_only else 'All tracks'} ({len(self.tracks)} tracks)"
                 elif ch in (ord("s"), ord("S")):
                     if len(self.tracks) > 1:
                         cur = self.tracks[self.playing_idx] if 0 <= self.playing_idx < len(self.tracks) else None
@@ -1483,14 +1495,17 @@ class Bel2TuiPlayer:
 def main():
     mode_flag = None
     force_ascii = False
+    mc_only = False
     pl_path = os.path.expanduser("~/rock-blues-pop-51.m3u8")
     for a in sys.argv[1:]:
         if a in ("--51", "--71", "--stereo"):
             mode_flag = a
         elif a == "--ascii":
             force_ascii = True
+        elif a == "--mc-only":
+            mc_only = True
         elif a in ("-h", "--help"):
-            print("Usage: bel2-tui [playlist.m3u8] [--51 | --71 | --stereo] [--ascii]")
+            print("Usage: bel2-tui [playlist.m3u8 | album.iso | sacd_dir] [--51 | --71 | --stereo] [--mc-only] [--ascii]")
             return
         elif not a.startswith("-"):
             pl_path = os.path.expanduser(a)
@@ -1516,6 +1531,7 @@ def main():
         mode_flag=mode_flag,
         playlist_name=os.path.basename(pl_path),
         force_ascii=force_ascii,
+        mc_only=mc_only,
     )
     curses.wrapper(player.run)
 
