@@ -571,9 +571,10 @@ class KittyVizRenderer:
 
 
 class Bel2TuiPlayer:
-    def __init__(self, tracks, mode_flag=None, playlist_name="playlist.m3u8", force_ascii=False, mc_only=False):
+    def __init__(self, tracks, mode_flag=None, playlist_name="playlist.m3u8", force_ascii=False, mc_only=False, hires_arg=None):
         self.all_tracks = list(tracks)
         self.mc_only = mc_only
+        self.hires_arg = hires_arg
         self.tracks = list(tracks)
         self.playlist_name = playlist_name
 
@@ -823,6 +824,8 @@ class Bel2TuiPlayer:
         ]
         if self.mode_flag in ("--51", "--71"):
             cmd.append(self.mode_flag)
+        if self.hires_arg:
+            cmd.append(self.hires_arg)
         if item.get("sacd_track"):
             cmd.extend(["--sacd-track", str(item["sacd_track"])])
         eq_b, eq_m, eq_t = EQ_PRESETS[self.eq_idx][1]
@@ -1496,6 +1499,7 @@ def main():
     mode_flag = None
     force_ascii = False
     mc_only = False
+    hires_arg = None
     pl_path = os.path.expanduser("~/rock-blues-pop-51.m3u8")
     for a in sys.argv[1:]:
         if a in ("--51", "--71", "--stereo"):
@@ -1504,8 +1508,10 @@ def main():
             force_ascii = True
         elif a == "--mc-only":
             mc_only = True
+        elif a == "--hires" or a.startswith("--hires="):
+            hires_arg = a
         elif a in ("-h", "--help"):
-            print("Usage: bel2-tui [playlist.m3u8 | album.iso | sacd_dir] [--51 | --71 | --stereo] [--mc-only] [--ascii]")
+            print("Usage: bel2-tui [playlist.m3u8 | album.iso | sacd_dir] [--51 | --71 | --stereo] [--mc-only] [--hires[=192000]] [--ascii]")
             return
         elif not a.startswith("-"):
             pl_path = os.path.expanduser(a)
@@ -1532,6 +1538,7 @@ def main():
         playlist_name=os.path.basename(pl_path),
         force_ascii=force_ascii,
         mc_only=mc_only,
+        hires_arg=hires_arg,
     )
     curses.wrapper(player.run)
 
