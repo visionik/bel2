@@ -42,6 +42,17 @@ EQ_PRESETS = [
     ("Warm", (3, 1, -3)),
 ]
 
+# Output format / sample-rate / DSD conversion profiles (cycle live with 'o')
+OUTPUT_PROFILES = [
+    ("Opus 48k", []),
+    ("SHM f32 96k", ["--rate", "96000", "--fmt", "f32le", "--dsd-out", "pcm"]),
+    ("SHM f32 176.4k", ["--rate", "176400", "--fmt", "f32le", "--dsd-out", "pcm"]),
+    ("SHM f32 192k", ["--rate", "192000", "--fmt", "f32le", "--dsd-out", "pcm"]),
+    ("SHM s24 192k", ["--rate", "192000", "--fmt", "s24le", "--dsd-out", "pcm"]),
+    ("SHM f32 352.8k", ["--rate", "352800", "--fmt", "f32le", "--dsd-out", "pcm"]),
+    ("DoP 176.4k", ["--dsd-out", "dop"]),
+]
+
 # Crisp 3x5 pixel bitmap font for GPU canvas labels
 FONT_3X5 = {
     "0": ("111", "101", "101", "101", "111"),
@@ -571,10 +582,10 @@ class KittyVizRenderer:
 
 
 class Bel2TuiPlayer:
-    def __init__(self, tracks, mode_flag=None, playlist_name="playlist.m3u8", force_ascii=False, mc_only=False, hires_arg=None):
+    def __init__(self, tracks, mode_flag=None, playlist_name="playlist.m3u8", force_ascii=False, mc_only=False, extra_play_args=None):
         self.all_tracks = list(tracks)
         self.mc_only = mc_only
-        self.hires_arg = hires_arg
+        self.extra_play_args = list(extra_play_args) if extra_play_args else []
         self.tracks = list(tracks)
         self.playlist_name = playlist_name
 
@@ -590,6 +601,7 @@ class Bel2TuiPlayer:
         self.sync_delay_ms = int(cfg.get("sync_delay_ms", default_sync))
         self.sync_delay_ms = max(0, min(1500, self.sync_delay_ms))
         self.eq_idx = int(cfg.get("eq_idx", 0)) % len(EQ_PRESETS)
+        self.out_idx = int(cfg.get("out_idx", 0)) % len(OUTPUT_PROFILES)
         self.sticky_peaks = bool(cfg.get("sticky_peaks", True))
 
         self.kitty_avail = (not force_ascii) and detect_kitty_graphics()
@@ -665,6 +677,7 @@ class Bel2TuiPlayer:
                 "mode_flag": self.mode_flag,
                 "kitty_viz": self.use_kitty_viz,
                 "eq_idx": self.eq_idx,
+                "out_idx": self.out_idx,
                 "sticky_peaks": self.sticky_peaks,
             }
             tmp = CONFIG_PATH + ".tmp"
@@ -824,8 +837,10 @@ class Bel2TuiPlayer:
         ]
         if self.mode_flag in ("--51", "--71"):
             cmd.append(self.mode_flag)
-        if self.hires_arg:
-            cmd.append(self.hires_arg)
+        if self.extra_play_args:
+            cmd.extend(self.extra_play_args)
+        else:
+            cmd.extend(OUTPUT_PROFILES[self.out_idx][1])
         if item.get("sacd_track"):
             cmd.extend(["--sacd-track", str(item["sacd_track"])])
         eq_b, eq_m, eq_t = EQ_PRESETS[self.eq_idx][1]
@@ -1057,7 +1072,8 @@ class Bel2TuiPlayer:
         fstr = (" [" + ",".join(flags) + "]") if flags else ""
         pk_lbl = "Pk:Sticky" if self.sticky_peaks else "Pk:Decay"
         eq_lbl = EQ_PRESETS[self.eq_idx][0]
-        hdr = f" BEL2 Spatial Player | {mode_lbl} | EQ:{eq_lbl} | {pk_lbl} | {state_lbl}{fstr} | Vol {int(round(self.gain * 100))}% | {viz_lbl} | {len(self.tracks)} tracks "
+        out_lbl = "CLI" if self.extra_play_args else OUTPUT_PROFILES[self.out_idx][0]
+        hdr = f" BEL2 | {mode_lbl} | {out_lbl} | EQ:{eq_lbl} | {pk_lbl} | {state_lbl}{fstr} | Vol {int(round(self.gain * 100))}% | {len(self.tracks)} tracks "
         stdscr.addnstr(0, 0, hdr.ljust(w), w, c_hdr)
 
         right_w = 44 if w >= 104 else (38 if w >= 88 else 0)
@@ -1268,7 +1284,7 @@ class Bel2TuiPlayer:
                         lfe_attr = c_bar_hi if self.db_disp[3] >= -6.0 else (c_bar_mid if e_lfe > 0.45 else c_bar_lo if lfe_fill > 0 else c_dim)
                         stdscr.addnstr(radar_y + 8, ox + 2, f"SUB [{lfe_bar}] {int(round(self.db_disp[3])):3d}dB", right_w - 4, lfe_attr)
 
-        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:All f:MC-Only h:Peak c:Ch e:EQ [/]:Sync q:Quit "
+        footer = " Enter:Play Space:Pause n/b:Next/Prev 1-0:Mute !):Solo A:All o:OutFmt f:MC h:Peak c:Ch e:EQ [/]:Sync q:Quit "
         stdscr.addnstr(h - 1, 0, footer.ljust(w), w - 1, c_hdr)
         stdscr.noutrefresh()
         with self.tty_lock:
@@ -1407,6 +1423,13 @@ class Bel2TuiPlayer:
                     self.mc_only = not self.mc_only
                     self.apply_filter()
                     self.status_msg = f"Filter: {'Multichannel 5.1/5.0 ONLY' if self.mc_only else 'All tracks'} ({len(self.tracks)} tracks)"
+                elif ch in (ord("o"), ord("O")):
+                    self.extra_play_args = []
+                    self.out_idx = (self.out_idx + 1) % len(OUTPUT_PROFILES)
+                    self.save_config()
+                    self.status_msg = f"Output: {OUTPUT_PROFILES[self.out_idx][0]}"
+                    if self.playing_idx >= 0:
+                        self.start_track(self.playing_idx)
                 elif ch in (ord("s"), ord("S")):
                     if len(self.tracks) > 1:
                         cur = self.tracks[self.playing_idx] if 0 <= self.playing_idx < len(self.tracks) else None
@@ -1499,9 +1522,12 @@ def main():
     mode_flag = None
     force_ascii = False
     mc_only = False
-    hires_arg = None
+    extra_play_args = []
     pl_path = os.path.expanduser("~/rock-blues-pop-51.m3u8")
-    for a in sys.argv[1:]:
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
         if a in ("--51", "--71", "--stereo"):
             mode_flag = a
         elif a == "--ascii":
@@ -1509,12 +1535,16 @@ def main():
         elif a == "--mc-only":
             mc_only = True
         elif a == "--hires" or a.startswith("--hires="):
-            hires_arg = a
+            extra_play_args.append(a)
+        elif a in ("--rate", "--fmt", "--dsd-out", "--dsd-mode") and i + 1 < len(argv):
+            extra_play_args.extend([a, argv[i + 1]])
+            i += 1
         elif a in ("-h", "--help"):
-            print("Usage: bel2-tui [playlist.m3u8 | album.iso | sacd_dir] [--51 | --71 | --stereo] [--mc-only] [--hires[=192000]] [--ascii]")
+            print("Usage: bel2-tui [playlist.m3u8 | album.iso | sacd_dir] [--51|--71|--stereo] [--mc-only] [--hires[=192000]] [--rate Hz] [--fmt opus|s16le|s24le|f32le] [--dsd-out pcm|dop] [--dsd-mode fast|hq] [--ascii]")
             return
         elif not a.startswith("-"):
             pl_path = os.path.expanduser(a)
+        i += 1
 
     if os.path.isdir(pl_path):
         tracks = scan_sacd_directory(pl_path, prefer_mc=(mode_flag != "--stereo"))
@@ -1538,7 +1568,7 @@ def main():
         playlist_name=os.path.basename(pl_path),
         force_ascii=force_ascii,
         mc_only=mc_only,
-        hires_arg=hires_arg,
+        extra_play_args=extra_play_args,
     )
     curses.wrapper(player.run)
 

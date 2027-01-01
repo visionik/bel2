@@ -160,8 +160,11 @@ static void usage(void) {
         "Options:\n"
         "  --opus             Stream 20ms Opus over BEL2 t=d (default, ~12 KB/s over SSH)\n"
         "  --pcm              Stream raw s16le over BEL2 t=d\n"
-        "  --shm              Stream zero-copy s16le over local POSIX SHM t=s\n"
-        "  --hires[=rate]     Zero-compression hi-res PCM over local SHM t=s (88200|96000|176400|192000, default 192000)\n"
+        "  --shm              Stream zero-copy PCM over local POSIX SHM t=s\n"
+        "  --hires[=rate]     Zero-compression hi-res SHM t=s (88200|96000|176400|192000|352800|384000, default 192000)\n"
+        "  --rate <Hz>        Output sample rate (48000|88200|96000|176400|192000|352800|384000)\n"
+        "  --fmt <fmt>        Sample format: opus | s16le | s24le | f32le (default f32le for --hires)\n"
+        "  --dsd-out <mode>   DSD output mode: pcm (DSD->PCM conversion) | dop (native DoP v1.1 176.4kHz)\n"
         "  --radio[=station]  Play live SomaFM radio (groovesalad|defcon|drone|lush)\n"
         "  --radio-all        Queue all 4 SomaFM stations as a skippable playlist\n"
         "  --playlist <file>  Load .m3u8/.m3u/.txt playlist (also auto-detected by extension)\n"
@@ -495,7 +498,8 @@ static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask);
 /* Demux a single SACD .iso track (raw DSD64 or lossless 5.1/2.0 DST) into a temporary
  * seekable DSDIFF (.dff) and stream 48 kHz s16le PCM from ffmpeg (auto-unlinks temp .dff). */
 static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sacd_track,
-                                    int *out_ch, int target_sr, const char *eq_arg, bool debug) {
+                                    int *out_ch, int target_sr, const char *ff_fmt, bool hq_mode,
+                                    const char *eq_arg, bool debug) {
     FILE *fp = fopen(iso_path, "rb");
     if (!fp) {
         perror("fopen sacd iso");
@@ -737,10 +741,12 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
     const char *ac_arg = (*out_ch == 6) ? "-ac 6 -channel_layout 5.1" : "-ac 2";
     const char *vol_filter = (eq_arg && eq_arg[0]) ? eq_arg : "-af \"volume=+6dB\"";
     int sr = (target_sr > 0) ? target_sr : SAMPLE_RATE;
-    char cmd[1024];
+    const char *out_fmt = (ff_fmt && ff_fmt[0]) ? ff_fmt : "s16le";
+    const char *swr_hq = hq_mode ? "-resampler swr -dither_method triangular" : "";
+    char cmd[1280];
     snprintf(cmd, sizeof(cmd),
-        "ffmpeg -hide_banner -loglevel fatal -i '%s' -vn %s -f s16le -ar %d %s - 2>/dev/null; rm -f '%s'",
-        dff_path, vol_filter, sr, ac_arg, dff_path);
+        "ffmpeg -hide_banner -loglevel fatal -i '%s' -vn %s %s -f %s -ar %d %s - 2>/dev/null; rm -f '%s'",
+        dff_path, vol_filter, swr_hq, out_fmt, sr, ac_arg, dff_path);
     return popen(cmd, "r");
 }
 
@@ -950,7 +956,9 @@ int main(int argc, char **argv) {
     bool spatial_51_test = false;
     bool orbit_3d_test = false;
     int surround_ch = 0; /* 0=stereo, 6=5.1, 8=7.1 */
-    int hires_rate = 0;  /* 0=48kHz default; 88200/96000/176400/192000 for --hires SHM */
+    int hires_rate = 0;  /* 0=48kHz default; 88200..384000 for --hires / --rate SHM */
+    enum { FMT_OPUS = 0, FMT_S16LE = 1, FMT_S24LE = 2, FMT_F32LE = 3, FMT_DOP = 4 } sample_fmt = FMT_OPUS;
+    bool dsd_dop = false;
     bool has_pos = false;
     float pos_x = 0.0f, pos_y = 0.0f, pos_z = -1.5f;
     int bitrate = 96000;
@@ -985,11 +993,36 @@ int main(int argc, char **argv) {
             mode = MODE_PCM;
         } else if (strcmp(argv[i], "--shm") == 0) {
             mode = MODE_SHM;
+            if (sample_fmt == FMT_OPUS) sample_fmt = FMT_S16LE;
         } else if (strcmp(argv[i], "--hires") == 0 || strncmp(argv[i], "--hires=", 8) == 0) {
             mode = MODE_SHM;
             hires_rate = (argv[i][7] == '=') ? atoi(argv[i] + 8) : 192000;
-            if (hires_rate != 88200 && hires_rate != 96000 && hires_rate != 176400 && hires_rate != 192000) {
+            if (hires_rate != 88200 && hires_rate != 96000 && hires_rate != 176400 &&
+                hires_rate != 192000 && hires_rate != 352800 && hires_rate != 384000) {
                 hires_rate = 192000;
+            }
+            if (sample_fmt == FMT_OPUS) sample_fmt = FMT_F32LE;
+        } else if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
+            int r = atoi(argv[++i]);
+            if (r == 88200 || r == 96000 || r == 176400 || r == 192000 || r == 352800 || r == 384000) {
+                hires_rate = r;
+                mode = MODE_SHM;
+                if (sample_fmt == FMT_OPUS) sample_fmt = FMT_F32LE;
+            }
+        } else if (strcmp(argv[i], "--fmt") == 0 && i + 1 < argc) {
+            const char *fs = argv[++i];
+            if (strcmp(fs, "f32le") == 0) { sample_fmt = FMT_F32LE; mode = MODE_SHM; if (hires_rate == 0) hires_rate = 192000; }
+            else if (strcmp(fs, "s24le") == 0) { sample_fmt = FMT_S24LE; mode = MODE_SHM; if (hires_rate == 0) hires_rate = 192000; }
+            else if (strcmp(fs, "s16le") == 0) { sample_fmt = FMT_S16LE; }
+            else if (strcmp(fs, "opus") == 0) { sample_fmt = FMT_OPUS; mode = MODE_OPUS; hires_rate = 0; }
+        } else if (strcmp(argv[i], "--dsd-out") == 0 && i + 1 < argc) {
+            if (strcmp(argv[++i], "dop") == 0) {
+                dsd_dop = true;
+                sample_fmt = FMT_DOP;
+                mode = MODE_SHM;
+                hires_rate = 176400; /* DoP v1.1 for DSD64 */
+            } else {
+                dsd_dop = false;
             }
         } else if (strcmp(argv[i], "--no-captions") == 0) {
             captions = false;
@@ -1156,12 +1189,14 @@ int main(int argc, char **argv) {
                     eq_bass, eq_mid, eq_treble);
             }
             int sacd_ch = 2;
+            const char *ff_out_fmt = (sample_fmt == FMT_F32LE) ? "f32le"
+                                   : ((sample_fmt == FMT_S24LE || sample_fmt == FMT_DOP) ? "s24le" : "s16le");
             in_fp = open_sacd_iso_pcm_pipe(input_src, sacd_prefer_mc || (surround_ch >= 6),
-                sacd_track, &sacd_ch, hires_rate > 0 ? hires_rate : SAMPLE_RATE, sacd_eq, debug);
+                sacd_track, &sacd_ch, hires_rate > 0 ? hires_rate : SAMPLE_RATE,
+                ff_out_fmt, dsd_hq, dsd_dop ? "-af \"volume=0dB\"" : sacd_eq, debug);
             if (!in_fp) goto track_advance;
             using_popen = true;
             eff_surround_ch = (sacd_ch == 6) ? 6 : 0;
-            (void)dsd_hq;
         } else if (yt_url) {
         const char *ac_arg = (surround_ch == 8) ? "-ac 8 -channel_layout 7.1"
                            : ((surround_ch == 6) ? "-ac 6 -channel_layout 5.1" : "-ac 2");
@@ -1210,15 +1245,17 @@ int main(int argc, char **argv) {
         }
         char cmd[2304];
         int dec_sr = (hires_rate > 0) ? hires_rate : SAMPLE_RATE;
+        const char *ff_out_fmt = (sample_fmt == FMT_F32LE) ? "f32le"
+                               : ((sample_fmt == FMT_S24LE || sample_fmt == FMT_DOP) ? "s24le" : "s16le");
         if (strncmp(input_src, "http://", 7) != 0 && strncmp(input_src, "https://", 8) != 0) {
             snprintf(cmd, sizeof(cmd),
-                "ffmpeg -hide_banner -loglevel fatal -i '%s' -vn %s -f s16le -ar %d %s - 2>/dev/null",
-                input_src, eq_arg, dec_sr, ac_arg);
+                "ffmpeg -hide_banner -loglevel fatal -i '%s' -vn %s -f %s -ar %d %s - 2>/dev/null",
+                input_src, eq_arg, ff_out_fmt, dec_sr, ac_arg);
         } else {
             snprintf(cmd, sizeof(cmd),
                 "ffmpeg -hide_banner -loglevel fatal -reconnect 1 -reconnect_streamed 1 "
-                "-reconnect_delay_max 5 -i '%s' -vn %s -f s16le -ar %d %s - 2>/dev/null",
-                input_src, eq_arg, dec_sr, ac_arg);
+                "-reconnect_delay_max 5 -i '%s' -vn %s -f %s -ar %d %s - 2>/dev/null",
+                input_src, eq_arg, ff_out_fmt, dec_sr, ac_arg);
         }
         in_fp = popen(cmd, "r");
         if (!in_fp) {
@@ -1228,13 +1265,17 @@ int main(int argc, char **argv) {
         using_popen = true;
     }
 
-    /* Hi-res zero-compression multichannel/stereo SHM path (--hires for exaSound 8ch DAC etc.) */
+    /* Hi-res zero-compression multichannel/stereo SHM path (f32le / s24le / s16le / DoP) */
     if (hires_rate > 0 && mode == MODE_SHM) {
         int hr_ch = (eff_surround_ch == 8) ? 8 : ((eff_surround_ch == 6) ? 6 : 2);
         const char *y_str = (hr_ch == 8) ? "7.1" : ((hr_ch == 6) ? "5.1" : "stereo");
-        int hr_frame_samples = (hires_rate * 20) / 1000; /* 20 ms frame (3840 @ 192 kHz) */
-        size_t hr_frame_bytes = (size_t)hr_frame_samples * (size_t)hr_ch * 2;
-        size_t hr_ring_size = 2097152; /* 2 MB SPSC ring */
+        int bps = (sample_fmt == FMT_F32LE) ? 4 : ((sample_fmt == FMT_S24LE || sample_fmt == FMT_DOP) ? 3 : 2);
+        const char *bel2_fmt_str = (sample_fmt == FMT_F32LE) ? "f32le"
+                                 : ((sample_fmt == FMT_DOP) ? "dop"
+                                 : ((sample_fmt == FMT_S24LE) ? "s24le" : "s16le"));
+        int hr_frame_samples = (hires_rate * 20) / 1000;
+        size_t hr_frame_bytes = (size_t)hr_frame_samples * (size_t)hr_ch * (size_t)bps;
+        size_t hr_ring_size = 4194304; /* 4 MB SPSC ring for up to 8ch @ 384 kHz f32le */
         size_t hr_total = sizeof(bel2_shm_header_t) + hr_ring_size;
         char hr_shm_name[32];
         snprintf(hr_shm_name, sizeof(hr_shm_name), "/b2h%d", (int)getpid());
@@ -1256,7 +1297,7 @@ int main(int argc, char **argv) {
         uint8_t *ring = (uint8_t *)hr_map + sizeof(bel2_shm_header_t);
         hdr->magic = BEL2_SHM_MAGIC;
         hdr->version = BEL2_PROTO_VERSION;
-        hdr->format = BEL2_FMT_S16LE;
+        hdr->format = (sample_fmt == FMT_F32LE) ? BEL2_FMT_F32LE : BEL2_FMT_S16LE;
         hdr->sample_rate = (uint32_t)hires_rate;
         hdr->channels = (uint32_t)hr_ch;
         hdr->ring_bytes = (uint32_t)hr_ring_size;
@@ -1266,12 +1307,12 @@ int main(int argc, char **argv) {
         bel2_b64_encode((const uint8_t *)hr_shm_name, strlen(hr_shm_name), b64_name, sizeof(b64_name));
         char open_seq[512];
         int olen = snprintf(open_seq, sizeof(open_seq),
-            "\033_Aa=o,i=%u,d=out,f=s16le,r=%d,c=%d,y=%s,g=%.2f,t=s,S=%zu,q=2;%s\033\\",
-            (unsigned)stream_id, hires_rate, hr_ch, y_str, gain, hr_total, b64_name);
+            "\033_Aa=o,i=%u,d=out,f=%s,r=%d,c=%d,y=%s,g=%.2f,t=s,S=%zu,q=2;%s\033\\",
+            (unsigned)stream_id, bel2_fmt_str, hires_rate, hr_ch, y_str, dsd_dop ? 1.0f : gain, hr_total, b64_name);
         write_all_stdout(open_seq, (size_t)olen);
         if (debug) {
-            fprintf(stderr, "[bel2-play] start: %s | out=Hi-Res SHM (%dch %s, %d Hz s16le, 0-copy) | id=%u\n",
-                title, hr_ch, y_str, hires_rate, (unsigned)stream_id);
+            fprintf(stderr, "[bel2-play] start: %s | out=Hi-Res SHM (%dch %s, %d Hz %s, 0-copy) | id=%u\n",
+                title, hr_ch, y_str, hires_rate, bel2_fmt_str, (unsigned)stream_id);
             fflush(stderr);
         }
 
@@ -1289,12 +1330,26 @@ int main(int argc, char **argv) {
             if (kact != 0 && kact != PLAY_SHUFFLE) { play_res = kact; break; }
             if (paused) { start_t += 20000ULL; usleep(20000); continue; }
             if (!read_exact(in_fp, fbuf, hr_frame_bytes)) break;
-            int16_t *s16 = (int16_t *)fbuf;
             for (int s = 0; s < hr_frame_samples; s++) {
                 float mix = 0.0f;
                 for (int c = 0; c < hr_ch; c++) {
-                    if (!((ch_mask >> c) & 1)) s16[s * hr_ch + c] = 0;
-                    float v = (float)s16[s * hr_ch + c] / 32768.0f;
+                    bool ch_on = ((ch_mask >> c) & 1) != 0;
+                    float v = 0.0f;
+                    if (bps == 4) {
+                        float *fp32 = (float *)fbuf;
+                        if (!ch_on && !dsd_dop) fp32[s * hr_ch + c] = 0.0f;
+                        v = fp32[s * hr_ch + c];
+                    } else if (bps == 3) {
+                        size_t bo = ((size_t)s * (size_t)hr_ch + (size_t)c) * 3;
+                        if (!ch_on && !dsd_dop) { fbuf[bo] = 0; fbuf[bo+1] = 0; fbuf[bo+2] = 0; }
+                        int32_t s24 = (int32_t)fbuf[bo] | ((int32_t)fbuf[bo+1] << 8) | ((int32_t)fbuf[bo+2] << 16);
+                        if (s24 & 0x800000) s24 |= (int32_t)0xFF000000;
+                        v = (float)s24 / 8388608.0f;
+                    } else {
+                        int16_t *s16 = (int16_t *)fbuf;
+                        if (!ch_on) s16[s * hr_ch + c] = 0;
+                        v = (float)s16[s * hr_ch + c] / 32768.0f;
+                    }
                     if (meter_ms > 0) m_sq[c] += (double)v * (double)v;
                     mix += v;
                 }
@@ -1324,7 +1379,7 @@ int main(int argc, char **argv) {
                 last_meter_t = cur_t;
                 double inv = 1.0 / (double)(m_samps > 0 ? m_samps : 1);
                 compute_eq16(eq_mono, eq_bands);
-                double kbps = (double)(hires_rate * hr_ch * 2) / 1024.0;
+                double kbps = (double)(hires_rate * hr_ch * bps) / 1024.0;
                 if (hr_ch == 6) {
                     fprintf(stderr, "[bel2-meter] %.1f %.3f %.3f %.3f %.3f %.3f %.3f | %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
                         kbps, sqrt(m_sq[0]*inv), sqrt(m_sq[1]*inv), sqrt(m_sq[2]*inv),
