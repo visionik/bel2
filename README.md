@@ -16,7 +16,9 @@ Audio is the last missing primitive. Without it:
 - **CLI AI voice agents**, dictation tools, and remote push-to-talk workflows cannot use your local microphone or play low-latency speech over SSH without separate WebRTC or PulseAudio tunnels.
 - TUI apps and widgets are still stuck with the 1963 ASCII bell (`\x07`).
 
-`BEL2` (`ESC _ A`) brings **1-way playback**, **cached one-shot SFX**, **2-way full-duplex voice with terminal-side AEC**, **timed subtitles / live captions**, **optional multi-channel (`5.1` / `7.1` / `foa` / `discrete`)**, **A/V lip-sync clocks**, and **zero-copy local POSIX SHM ring buffers** to the terminal, while staying **5.4 KB/s** for speech and **17.4 KB/s** for stereo music over SSH via Opus. The sender also emits **optional hi-res PCM (`s24le`, up to 384 kHz over SHM)** and **DSD64 sources via DoP v1.1** (`f=dop`, 24-bit samples at 176.4 kHz, bit-exact output to a DoP-capable DAC). The vestty macOS host (deftai/libvestty) supports **OPTIONAL** 7.1.4 (`c=12`), `f=eac3` E-AC-3 JOC (Atmos) passthrough and positioned streams (object-style audio) with live `a=p` `X`/`Y`/`Z` updates. It accepts `s24le`, `dop`, `eac3` and rates 16000, 24000, 48000, 88200, 96000, 176400, 192000, 352800, 384000 Hz, but not 44100 Hz. The Zig reference terminal and `reference/bel2.h`, `reference/bel2.py` reject these three formats; the Zig engine supports layouts only up to 7.1 and ignores position coordinates. No sender in this repo emits `eac3` yet.
+`BEL2` (`ESC _ A`) brings **1-way playback**, **cached one-shot SFX**, **2-way full-duplex voice with terminal-side AEC**, **timed subtitles / live captions**, **A/V lip-sync clocks**, and **zero-copy local POSIX SHM ring buffers** to the terminal, while staying **5.4 KB/s** for speech and **17.4 KB/s** for stereo music over SSH via Opus.
+
+BEL2 also includes **OPTIONAL** multi-channel audio (`5.1` / `7.1` / `7.1.4` / `foa` / `discrete`), **hi-res PCM (`s24le`, up to 384 kHz over SHM)**, **DSD64 via DoP v1.1** (`f=dop`, 24-bit samples at 176.4 kHz, bit-exact to a DoP-capable DAC), **Dolby Atmos passthrough** (`f=eac3`, E-AC-3 JOC), and **3D positioned audio objects** with live `a=p` `X`/`Y`/`Z` moves and head tracking. These features are implemented in the vestty macOS host (deftai/libvestty); 7.1.4 uses `c=12`.
 
 DSD is a source format in `bel2-play`: SACD ScarletBook `.iso` (raw DSD64 or lossless DST, stereo and 5.1 areas), plus `.dsf`/`.dff`. Only DSD64 (2.8224 MHz) is handled. `--dsd-out pcm` decodes to PCM via ffmpeg or the optional Verin `libvest_audio` DSD64-to-`s24le` 256-tap FIR engine (`--dsd-engine verin`); `--dsd-out dop` packs DSD64 into DoP, forces gain to 1.0 and disables channel muting to preserve the markers. Native DSD on the wire and DSD128/256/512 are not defined.
 
@@ -83,12 +85,12 @@ ESC _ A <key=value,...> [ ; <base64-payload> ] ESC \
 | Action (`a=`) | Direction | Purpose |
 |---|---|---|
 | `q` | Client → Term | Capability query (pair with `CSI c` DA1 sentinel for instant fallback) |
-| `o` | Client → Term | Open stream (`d=out\|in\|duplex`, `f=opus\|s16le\|f32le\|s24le\|dop\|eac3` (`s24le`/`dop`/`eac3` **OPTIONAL**), `r=48000`, `c=1..8` or **OPTIONAL** `c=12,y=7.1.4`, `y=layout`, `t=d\|s`, **OPTIONAL** positioned streams `X=,Y=,Z=`) |
+| `o` | Client → Term | Open stream (`d=out\|in\|duplex`, `f=opus\|s16le\|f32le\|s24le\|dop\|eac3` (`s24le` hi-res PCM, `dop` DSD64 and `eac3` Dolby Atmos passthrough are **OPTIONAL**), `r=48000` (hi-res PCM up to `384000`), `c=1..8` or **OPTIONAL** `c=12,y=7.1.4`, `y=layout`, `t=d\|s`, **OPTIONAL** 3D audio objects `X=,Y=,Z=`) |
 | `w` | Client → Term | Write playback audio frame (`i=id`, `n=seq`, `T=pts_us`, `m=0\|1`) |
 | `r` | Term → Client | Captured mic frame on `stdin` (`i=id`, `n=seq`, `T=pts_us`, `L=rms_level`, `V=vad`) |
 | `s` | Bidirectional | Timed subtitle / live caption cue (`i=id`, `n=cue_id`, `T=pts_us`, `D=dur_ms`, `F=0\|1`, `l=lang`, `k=speaker`) |
 | `u` | Client → Term | Trigger cached one-shot sound effect (`a=t` uploads once, `a=u` replays in 22 bytes) |
-| `p` | Client → Term | Update live stream controls (pause/resume `S=`, gain `g=`, pan `P=`, mute `M=`, **OPTIONAL** position `X=`, `Y=`, `Z=`) |
+| `p` | Client → Term | Update live stream controls (pause/resume `S=`, gain `g=`, pan `P=`, mute `M=`, **OPTIONAL** live 3D object moves `X=`, `Y=`, `Z=`) |
 | `x` | Client → Term | Flush queued playback buffer & pending captions immediately (barge-in / seek / pause) |
 | `k` | Client → Term | Query hardware playback clock (`pts_played_us`, `buffered_ms`, `underruns`) for A/V lip-sync |
 | `b` | Client → Term | Replenish capture flow-control credits (`W=frames`) |

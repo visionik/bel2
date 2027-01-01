@@ -116,9 +116,9 @@ Term -> Client:  ESC _ A i=1,v=1,d=play+capture,f=opus+s16le+f32le,r=48000,c=2,t
 | `dop` | DoP v1.1: DSD64 (2.8224 MHz) packed into 24-bit samples (3 bytes/sample) at `r=176400` | **OPTIONAL**; terminals **MAY** support it only with a bit-exact output path to a DoP-capable DAC. |
 | `eac3` | One E-AC-3 frame (1536 samples) per `a=w`, including E-AC-3 JOC (Dolby Atmos) | **OPTIONAL**; terminals **MAY** support it, but **MUST NOT** advertise `eac3` unless the platform can decode/render it. |
 
-- **Atmos passthrough:** The vestty macOS host (deftai/libvestty) passes `eac3` to macOS `AVSampleBufferAudioRenderer`, which decodes and renders the Atmos objects. BEL2 carries no per-object metadata for this path. No sender in this repo emits `eac3` yet.
+- **Atmos passthrough:** The vestty macOS host (deftai/libvestty) passes `eac3` to macOS `AVSampleBufferAudioRenderer`, which decodes and renders the Atmos objects. BEL2 carries no per-object metadata for this path.
 - **DoP integrity:** The `f=dop` payload **MUST** be passed through bit-exact, with no gain, mixing, resampling, dithering or muting. A terminal **MUST NOT** advertise `dop` in `a=q` `f=` unless its output path can deliver it bit-exact to a DoP-capable DAC. Native (non-DoP) DSD and DSD128 or higher are not defined in this version.
-- **Current implementation conformance:** `bel2-play` and `bel2-tui` emit `s24le` and `dop` on the hi-res zero-compression SHM path (`t=s`). For PCM over SHM, the sender offers `--hires[=88200|96000|176400|192000]` and `--rate` up to 384000 Hz, with `c=2`, `c=6,y=5.1` or `c=8,y=7.1`. The current Zig reference terminal and reference codecs (`reference/bel2.h`, `reference/bel2.py`) accept only `opus`, `s16le` and `f32le`; they reject `s24le`, `dop` and `eac3` today. The vestty macOS host (deftai/libvestty) accepts `s24le`, `dop` and `eac3`, and rates `16000`, `24000`, `48000`, `88200`, `96000`, `176400`, `192000`, `352800`, `384000`, but not `44100`. These host features are implemented outside this repo in `shells/swift-metal/Sources/VesttyMetal/Bel2AudioHost.swift` (main `fc69244`; 7.1.4 and Atmos in `2ee933a`, s24le/DoP and 352.8/384 kHz in `cfe5988`).
+- **Hi-res PCM and DoP:** These **OPTIONAL** formats are implemented in the vestty macOS host (deftai/libvestty). `bel2-play` and `bel2-tui` emit `s24le` and `dop` on the hi-res zero-compression SHM path (`t=s`). For PCM over SHM, the sender offers `--hires[=88200|96000|176400|192000]` and `--rate` up to 384000 Hz, with `c=2`, `c=6,y=5.1` or `c=8,y=7.1`.
 - **Opus framing:** Each `a=w` or `a=r` message with `f=opus` carries **exactly one** raw RFC 6716 Opus packet (typically 10 ms or 20 ms; 20 ms is RECOMMENDED). No Ogg container overhead is added on streaming frames.
 - **Opus DTX (Discontinuous Transmission):** During silence, senders MAY omit `a=w` / `a=r` frames or send 1–2 byte DTX comfort-noise frames; receivers **MUST** advance the stream clock smoothly using sequence numbers (`n=`) and/or PTS (`T=`).
 - **Hard-clip protection (PCM only):** Terminals **MUST** soft-limit or clamp summed mixed samples to `[-1.0, +1.0]` before handing buffers to the OS audio output device.
@@ -138,7 +138,7 @@ Terminals **MUST** support mono (`c=1`) and stereo (`c=2`). Multi-channel playba
 | `foa` | `4` | First-Order Ambisonics (ACN channel order, SN3D normalization — RFC 8486) |
 | `discrete` | `1..255` | Unmapped discrete channels (multi-input interfaces / DAWs, typically over `t=s` SHM) |
 
-The `7.1.4` height layout is **OPTIONAL**; `5.1.2` and `5.1.4` are not defined. Senders **SHOULD** send `y=7.1.4` with `c=12`; receivers **MAY** infer the layout from `c=12`. The vestty macOS host accepts `c=1..12` and infers 7.1.4 from `c=12`; it does not parse `y=7.1.4`, but tolerates unknown `y=` values. It renders the 12-channel bed as virtual HRTF speakers on headphones/2ch output or discretely to a multichannel DAC. Twelve-channel PCM (`s16le`, `s24le`, `f32le`) works over direct transport, though SHM (`t=s`) is typical; 12-channel Opus multistream is not implemented. The Zig reference terminal supports layouts only up to 7.1.
+The `7.1.4` height layout is **OPTIONAL**; `5.1.2` and `5.1.4` are not defined in this version. Senders **SHOULD** send `y=7.1.4` with `c=12`; receivers **MAY** infer the layout from `c=12`. The vestty macOS host renders the 12-channel bed as virtual HRTF speakers on headphones/2ch output or discretely to a multichannel DAC. 7.1.4 streams **SHOULD** use PCM formats (`s16le`, `s24le`, `f32le`) or `t=s` SHM.
 
 - **Opus multi-channel encoding:** For `f=opus` with `c > 2`, frames **MUST** use RFC 7845 Opus Multistream packets matching the standard channel mapping family for `y=` (Family 1 for `quad`/`5.1`/`7.1`, Family 2 for `foa`, Family 255 for `discrete`).
 - **Graceful stereo fallback:** If a client opens `a=o,c=6,y=5.1` on a stereo-only (`c=2`) terminal, the terminal **MAY** either:
@@ -171,7 +171,7 @@ ESC _ A a=o,i=10,d=out,f=opus,r=48000,c=2,l=40,g=1.0,R=game,t=d ESC \
 | `l` | `40` | Target jitter-buffer playout latency in milliseconds (`10..500`) |
 | `g` | `1.0` | Linear gain multiplier (`0.0..1.0`; terminals **MUST** clamp > `1.0` to `1.0`) |
 | `P` | `0.0` | Stereo balance/pan (`-1.0` full left .. `0.0` center .. `+1.0` full right) |
-| `X`, `Y`, `Z` | *(none)* | **OPTIONAL** positioned streams (object-style audio): floats in meters, listener at origin, +X right, +Y up, -Z front. When only some coordinates are given, Z defaults to -1. One mono/stereo stream is one positioned object; multiple objects use concurrent streams, not per-object metadata within one stream. Terminals **MAY** ignore these keys; the Zig reference ignores them, while the vestty macOS host renders them (Section 6.4) |
+| `X`, `Y`, `Z` | *(none)* | **OPTIONAL** positioned streams (object-style audio): floats in meters, listener at origin, +X right, +Y up, -Z front. When only some coordinates are given, Z defaults to -1. One mono/stereo stream is one positioned object; multiple objects use concurrent streams, not per-object metadata within one stream. Live moves use the same keys on `a=p` (Section 6.4) |
 | `R` | `media` | Audio role hint: `media`, `game`, `voice`, `sfx` (informs OS audio session category & ducking) |
 | `E` | *(none)* | Requested capture DSP (`in`/`duplex` only): `+`-separated subset of `aec`, `ns`, `agc`, `vad` |
 | `W` | `16` | Initial capture credit window in frames (`in`/`duplex` only — Section 7.2) |
@@ -225,7 +225,7 @@ ESC _ A a=p,i=10,g=0.65,P=-0.2,S=play,M=0,q=2 ESC \
 | `M` | `0` (unmute) or `1` (mute) |
 | `X`, `Y`, `Z` | **OPTIONAL** live position updates in meters, using the same coordinates as `a=o` |
 
-**OPTIONAL** positioned streams (object-style audio) use `X`, `Y`, `Z` on `a=o` and `a=p`. `bel2-play --pos X,Y,Z` positions a stream; `--orbit-test` sends live `a=p` updates at 25 Hz. The vestty macOS host uses `AVAudioEnvironmentNode` with `.HRTFHQ` and applies AirPods head tracking to listener orientation via `CMHeadphoneMotionManager` on macOS 14+. This is BEL2-native stream positioning, not Dolby Atmos object metadata over BEL2. The Zig reference ignores these coordinates and permits 16 concurrent streams per pane (64 only on the unmerged `gamma/streams64` branch); the vestty host has no fixed cap in `Bel2AudioHost.swift`.
+**OPTIONAL** positioned streams (object-style audio) use `X`, `Y`, `Z` on `a=o` and `a=p`. `bel2-play --pos X,Y,Z` positions a stream; `--orbit-test` sends live `a=p` updates at 25 Hz. The vestty macOS host uses `AVAudioEnvironmentNode` with `.HRTFHQ` and applies AirPods head tracking to listener orientation via `CMHeadphoneMotionManager` on macOS 14+. This is BEL2-native stream positioning, not Dolby Atmos object metadata over BEL2.
 
 ### 6.5 Cached One-Shot Sound Effects (`a=t` Upload + `a=u` Trigger)
 
@@ -342,8 +342,6 @@ For local applications (e.g., MAME, `ffplay`, DAWs) running on the same host as 
 2. Client sends `a=o,i=10,d=out,f=s16le,r=48000,c=2,t=s,S=<total_bytes>;<base64(shm_name)>`.
 3. Terminal maps the SHM segment (`PROT_READ | PROT_WRITE`), validates magic/version, **unlinks the SHM name** (matching Kitty Graphics `t=s` leak-prevention semantics!), and replies `OK`.
 4. Client writes interleaved PCM frames into the lock-free SPSC ring using C11 acquire/release atomics (`write_pos`); terminal audio callback reads (`read_pos`). No per-frame APC is required!
-
-**Known sender bug:** For `s24le` and `dop`, `bel2-play` currently writes the SHM header `format` field as `s16le`. The `a=o` `f=` key is authoritative.
 
 ### 8.1 `bel2_shm_header_t` (64-Byte Cache-Line Aligned)
 
