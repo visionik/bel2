@@ -8,6 +8,7 @@
  *   - Piped 48kHz stereo s16le stdin:          mpv --ao=pcm ... | bel2-play
  *   - mpd audio_output { type "pipe" command "bel2-play --opus --no-captions" }
  */
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -490,227 +491,244 @@ static uint32_t sacd_u32be(const uint8_t *p) {
 
 static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask);
 
-/* Stream raw DSD sectors from a ripped SACD .iso (ScarletBook 2048/2064) -> 48kHz PCM -> BEL2 */
-static int play_sacd_iso(const char *iso_path, uint32_t stream_id, float gain,
-                         bool captions, bool debug, int meter_ms,
-                         bool prefer_mc, bool hq_mode, int sacd_track,
-                         bool ctrl_stdin, uint16_t *ch_mask, double max_seconds) {
+/* Fork a streaming SACD .iso -> DSDIFF (.dff) -> ffmpeg -> 48kHz s16le PCM pipeline.
+ * Supports BOTH raw DSD64 (88+ stereo discs) and lossless DST (all 5.1 MC + 2ch DST discs),
+ * 2048/2064 sectors, and exact --sacd-track N seeking via SACDTRL1. */
+static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sacd_track,
+                                    int *out_ch, const char *eq_arg, bool debug) {
     FILE *fp = fopen(iso_path, "rb");
     if (!fp) {
         perror("fopen sacd iso");
-        return 1;
+        return NULL;
     }
-    /* Detect 2048 vs 2064 sector size at LSN 510 ("SACDMTOC") */
     uint8_t sec[2064];
     int sec_size = 0, pay_off = 0;
     const int try_sizes[2] = {2048, 2064};
     const int try_offs[2]  = {0, 12};
     for (int ti = 0; ti < 2; ti++) {
         if (fseeko(fp, (off_t)510 * try_sizes[ti], SEEK_SET) == 0 &&
-            fread(sec, 1, (size_t)try_sizes[ti], fp) == (size_t)try_sizes[ti]) {
-            if (memcmp(sec + try_offs[ti], "SACDMTOC", 8) == 0) {
-                sec_size = try_sizes[ti];
-                pay_off = try_offs[ti];
-                break;
-            }
+            fread(sec, 1, (size_t)try_sizes[ti], fp) == (size_t)try_sizes[ti] &&
+            memcmp(sec + try_offs[ti], "SACDMTOC", 8) == 0) {
+            sec_size = try_sizes[ti];
+            pay_off = try_offs[ti];
+            break;
         }
     }
     if (sec_size == 0) {
         fprintf(stderr, "[bel2-play] %s: SACDMTOC not found at LSN 510\n", iso_path);
         fclose(fp);
-        return 1;
+        return NULL;
     }
     uint32_t two_lsn = sacd_u32be(sec + pay_off + 64);
     uint32_t mc_lsn  = sacd_u32be(sec + pay_off + 72);
     uint32_t area_lsn = (prefer_mc && mc_lsn > 0) ? mc_lsn : (two_lsn > 0 ? two_lsn : mc_lsn);
     if (area_lsn == 0 || fseeko(fp, (off_t)area_lsn * sec_size, SEEK_SET) != 0 ||
         fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) {
-        fprintf(stderr, "[bel2-play] %s: failed reading Area TOC at LSN %u\n", iso_path, (unsigned)area_lsn);
         fclose(fp);
-        return 1;
+        return NULL;
     }
     bool is_mc = (memcmp(sec + pay_off, "MULCHTOC", 8) == 0);
-    int ch = sec[pay_off + 40];
-    if (ch < 2) ch = 2;
-    if (is_mc && ch < 5) ch = 6;
+    int ch = sec[pay_off + 34];
+    if (ch < 2) ch = is_mc ? 6 : 2;
     if (ch > 6) ch = 6;
-    uint32_t tr_start = sacd_u32be(sec + pay_off + 48);
-    uint32_t tr_end   = sacd_u32be(sec + pay_off + 52);
-    int tr_count = sec[pay_off + 44];
-    /* If --sacd-track N is requested, look up track N in SACDTRL1 (sector area_lsn + 1) */
+    int tr_count = sec[pay_off + 69];
+    uint32_t tr_start = sacd_u32be(sec + pay_off + 72);
+    uint32_t tr_end   = sacd_u32be(sec + pay_off + 76);
+
     if (sacd_track > 0 && sacd_track <= tr_count) {
         uint8_t trl[2064];
         if (fseeko(fp, (off_t)(area_lsn + 1) * sec_size, SEEK_SET) == 0 &&
             fread(trl, 1, (size_t)sec_size, fp) == (size_t)sec_size &&
             memcmp(trl + pay_off, "SACDTRL1", 8) == 0) {
             int ti = sacd_track - 1;
-            int len_off = (sec_size >= pay_off + 8 + 255 * 4 + tr_count * 4)
-                ? (pay_off + 8 + 255 * 4) : (pay_off + 8 + tr_count * 4);
             uint32_t ts = sacd_u32be(trl + pay_off + 8 + ti * 4);
-            uint32_t tl = sacd_u32be(trl + len_off + ti * 4);
+            uint32_t tl = sacd_u32be(trl + pay_off + 8 + 255 * 4 + ti * 4);
             if (ts > 0 && tl > 0) {
                 tr_start = ts;
                 tr_end = ts + tl - 1;
             }
         }
     }
+
+    /* Probe first audio sector for DST vs raw DSD */
+    bool is_dst = false;
+    if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0 &&
+        fread(sec, 1, (size_t)sec_size, fp) == (size_t)sec_size) {
+        is_dst = (sec[pay_off] & 0x01) != 0;
+    }
     if (debug) {
-        fprintf(stderr, "[bel2-play] sacd: %s | sector=%d | area=%s (%dch) | LSN %u..%u | mode=%s\n",
-            iso_path, sec_size, is_mc ? "5.1 MC" : "2.0 Stereo", ch,
-            (unsigned)tr_start, (unsigned)tr_end, hq_mode ? "ultra-quality FIR" : "ultra-fast LUT");
+        fprintf(stderr, "[bel2-play] src: SACD %s (%dch %s) | track %d/%d | LSN %u..%u\n",
+            is_mc ? "5.1 MC" : "2.0 Stereo", ch, is_dst ? "DST lossless" : "raw DSD64",
+            sacd_track > 0 ? sacd_track : 1, tr_count, (unsigned)tr_start, (unsigned)tr_end);
         fflush(stderr);
     }
+    *out_ch = (ch >= 5) ? 6 : 2;
 
-    int err = 0;
-    OpusEncoder *st_enc = NULL;
-    OpusMSEncoder *ms_enc = NULL;
-    if (ch == 6) {
-        unsigned char map51[6] = {0, 4, 1, 2, 3, 5};
-        ms_enc = opus_multistream_encoder_create(SAMPLE_RATE, 6, 4, 2, map51, OPUS_APPLICATION_AUDIO, &err);
-        if (ms_enc) opus_multistream_encoder_ctl(ms_enc, OPUS_SET_BITRATE(256000));
-    } else {
-        st_enc = opus_encoder_create(SAMPLE_RATE, 2, OPUS_APPLICATION_AUDIO, &err);
-        if (st_enc) opus_encoder_ctl(st_enc, OPUS_SET_BITRATE(128000));
+    int to_ff[2], from_ff[2];
+    if (pipe(to_ff) != 0) { fclose(fp); return NULL; }
+    if (pipe(from_ff) != 0) { close(to_ff[0]); close(to_ff[1]); fclose(fp); return NULL; }
+
+    /* Child 1: ffmpeg reading streaming DSDIFF from to_ff[0] -> 48kHz s16le PCM to from_ff[1] */
+    pid_t ff_pid = fork();
+    if (ff_pid == 0) {
+        dup2(to_ff[0], STDIN_FILENO);
+        dup2(from_ff[1], STDOUT_FILENO);
+        close(to_ff[0]); close(to_ff[1]);
+        close(from_ff[0]); close(from_ff[1]);
+        fclose(fp);
+        char ff_cmd[1024];
+        const char *ac_arg = (*out_ch == 6) ? "-ac 6 -channel_layout 5.1" : "-ac 2";
+        const char *vol_filter = (eq_arg && eq_arg[0]) ? eq_arg : "-af \"volume=+6dB\"";
+        snprintf(ff_cmd, sizeof(ff_cmd),
+            "exec ffmpeg -hide_banner -loglevel fatal -f iff -i pipe:0 -vn %s -f s16le -ar 48000 %s - 2>/dev/null",
+            vol_filter, ac_arg);
+        execl("/bin/sh", "sh", "-c", ff_cmd, (char *)NULL);
+        _exit(127);
     }
 
-    char open_seq[256];
-    int olen = (ch == 6)
-        ? snprintf(open_seq, sizeof(open_seq), "\033_Aa=o,i=%u,d=out,f=opus,r=48000,c=6,y=5.1,l=60,g=%.2f,t=d,q=2\033\\", (unsigned)stream_id, gain)
-        : snprintf(open_seq, sizeof(open_seq), "\033_Aa=o,i=%u,d=out,f=opus,r=48000,c=2,l=60,g=%.2f,t=d,q=2\033\\", (unsigned)stream_id, gain);
-    write_all_stdout(open_seq, (size_t)olen);
-    if (captions) send_caption(stream_id, "SACD ISO (DSD64 -> PCM -> BEL2)", 3000);
+    /* Child 2: ScarletBook ISO sector demuxer -> DSDIFF (.dff) stream into to_ff[1] */
+    pid_t dmx_pid = fork();
+    if (dmx_pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        close(to_ff[0]);
+        close(from_ff[0]);
+        close(from_ff[1]);
+        FILE *out = fdopen(to_ff[1], "wb");
+        if (!out) _exit(1);
 
-    /* 8-bit popcount LUT for DSD bytes -> [-1.0, +1.0] */
-    float lut[256];
-    for (int v = 0; v < 256; v++) {
-        int ones = __builtin_popcount((unsigned)v);
-        lut[v] = ((float)ones - 4.0f) * 0.25f;
-    }
+        /* Write streaming DSDIFF header (large 64-bit placeholder sizes for streaming pipe) */
+        const uint8_t ch_ids_2[8]  = "SLFTSRGT";
+        const uint8_t ch_ids_5[20] = "MLFTMRGTC   LS  RS  ";
+        const uint8_t ch_ids_6[24] = "MLFTMRGTC   LFE LS  RS  ";
+        const uint8_t *ch_ids = (ch == 2) ? ch_ids_2 : ((ch == 5) ? ch_ids_5 : ch_ids_6);
+        size_t ch_ids_len = (size_t)ch * 4;
 
-    float cic1[6] = {0}, cic2[6] = {0};
-    float pcm_frame[FRAME_SAMPLES * 6];
-    int pcm_fill = 0;
-    uint8_t pkt[4000];
-    char wire[16384];
-    uint32_t seq = 0;
-    uint64_t total_wire = 0;
-    uint64_t start_t = now_us();
-    uint64_t last_meter_t = start_t;
-    double meter_sq[6] = {0};
-    uint64_t meter_samples = 0;
-    float eq_mono[EQ_FFT_N] = {0};
-    int eq_bands[EQ_BANDS] = {0};
+        uint8_t prop[128];
+        size_t po = 0;
+        memcpy(prop + po, "SND ", 4); po += 4;
+        /* FS chunk */
+        memcpy(prop + po, "FS  ", 4); po += 4;
+        uint8_t u64_4[8] = {0,0,0,0,0,0,0,4};
+        memcpy(prop + po, u64_4, 8); po += 8;
+        uint32_t fs_be = htonl(2822400);
+        memcpy(prop + po, &fs_be, 4); po += 4;
+        /* CHNL chunk */
+        memcpy(prop + po, "CHNL", 4); po += 4;
+        uint64_t chnl_sz = 2 + ch_ids_len;
+        for (int b = 7; b >= 0; b--) prop[po++] = (uint8_t)((chnl_sz >> (b * 8)) & 0xFF);
+        prop[po++] = 0; prop[po++] = (uint8_t)ch;
+        memcpy(prop + po, ch_ids, ch_ids_len); po += ch_ids_len;
+        /* CMPR chunk */
+        memcpy(prop + po, "CMPR", 4); po += 4;
+        uint8_t cmpr_sz[8] = {0,0,0,0,0,0,0,19};
+        memcpy(prop + po, cmpr_sz, 8); po += 8;
+        if (is_dst) {
+            memcpy(prop + po, "DST ", 4); po += 4;
+            prop[po++] = 14;
+            memcpy(prop + po, "DST Encoded   ", 14); po += 14;
+            prop[po++] = 0; /* pad to even */
+        } else {
+            memcpy(prop + po, "DSD ", 4); po += 4;
+            prop[po++] = 14;
+            memcpy(prop + po, "not compressed", 14); po += 14;
+            prop[po++] = 0; /* pad to even */
+        }
 
-    /* Decimate DSD64 (2.8224 MHz) -> 48 kHz (~58.8 bits = ~7 bytes/sample per channel) */
-    const int dsd_decim_bytes = 7;
-    float ch_acc[6] = {0};
-    int ch_acc_n = 0;
+        uint8_t big_sz[8] = {0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00}; /* ~32 GB streaming sentinel */
+        fwrite("FRM8", 1, 4, out); fwrite(big_sz, 1, 8, out); fwrite("DSD ", 1, 4, out);
+        fwrite("FVER", 1, 4, out); fwrite(u64_4, 1, 8, out);
+        uint8_t ver[4] = {1, 5, 0, 0}; fwrite(ver, 1, 4, out);
+        fwrite("PROP", 1, 4, out);
+        for (int b = 7; b >= 0; b--) fputc((int)((po >> (b * 8)) & 0xFF), out);
+        fwrite(prop, 1, po, out);
 
-    if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
-        for (uint32_t lsn = tr_start; lsn <= tr_end && !g_stop; lsn++) {
-            poll_ctrl_pipe_mask(ctrl_stdin, ch_mask);
-            if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
-            uint8_t h0 = sec[pay_off];
-            uint8_t h1 = sec[pay_off + 1];
-            int n_pkts = (h0 >> 3) & 0x1F;
-            int n_frms = h0 & 0x07;
-            bool is_dst = ((h1 & 0x80) != 0);
-            if (n_pkts < 1 || is_dst) continue;
-            int p_len = (((int)sec[pay_off + 2] & 0x07) << 8) | sec[pay_off + 3];
-            int d_off = pay_off + 2 + n_pkts * 2 + n_frms * 4;
-            if (d_off >= sec_size || p_len <= 0) continue;
-            if (d_off + p_len > sec_size) p_len = sec_size - d_off;
-
-            for (int off = 0; off + ch <= p_len && !g_stop; off += ch) {
-                for (int c = 0; c < ch; c++) {
-                    ch_acc[c] += lut[sec[d_off + off + c]];
+        if (is_dst) {
+            fwrite("DST ", 1, 4, out); fwrite(big_sz, 1, 8, out);
+            uint8_t frte[20] = {'F','R','T','E', 0,0,0,0,0,0,0,6, 0x00,0x10,0x00,0x00, 0,75};
+            fwrite(frte, 1, 18, out);
+            uint8_t *fbuf = (uint8_t *)malloc(131072);
+            size_t flen = 0;
+            bool seen_start = false;
+            if (fbuf && fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
+                for (uint32_t lsn = tr_start; lsn <= tr_end; lsn++) {
+                    if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
+                    uint8_t h = sec[pay_off];
+                    int n_pkts = (h >> 5) & 0x07;
+                    int n_frms = (h >> 2) & 0x07;
+                    bool sec_dst = (h & 0x01) != 0;
+                    int off = pay_off + 1;
+                    uint16_t pinfo[8];
+                    for (int pi = 0; pi < n_pkts; pi++) {
+                        pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
+                        off += 2;
+                    }
+                    off += n_frms * (sec_dst ? 4 : 3);
+                    for (int pi = 0; pi < n_pkts; pi++) {
+                        bool fstart = (pinfo[pi] & 0x8000) != 0;
+                        int dtype = (pinfo[pi] >> 11) & 0x07;
+                        int plen = pinfo[pi] & 0x07FF;
+                        if (off + plen > sec_size) plen = sec_size - off;
+                        if (dtype == 2 && plen > 0) {
+                            if (fstart) {
+                                if (seen_start && flen > 0) {
+                                    fwrite("DSTF", 1, 4, out);
+                                    for (int b = 7; b >= 0; b--) fputc((int)((flen >> (b * 8)) & 0xFF), out);
+                                    fwrite(fbuf, 1, flen, out);
+                                    if (flen & 1) fputc(0, out);
+                                    fflush(out);
+                                }
+                                flen = 0;
+                                seen_start = true;
+                            }
+                            if (seen_start && flen + (size_t)plen <= 131072) {
+                                memcpy(fbuf + flen, sec + off, (size_t)plen);
+                                flen += (size_t)plen;
+                            }
+                        }
+                        off += plen;
+                    }
                 }
-                ch_acc_n++;
-                if (ch_acc_n >= dsd_decim_bytes) {
-                    for (int c = 0; c < ch; c++) {
-                        float avg = ch_acc[c] / (float)dsd_decim_bytes;
-                        float s;
-                        if (hq_mode) {
-                            /* 2nd-order smooth low-pass approximation for HQ mode */
-                            cic1[c] += 0.38f * (avg - cic1[c]);
-                            cic2[c] += 0.38f * (cic1[c] - cic2[c]);
-                            s = cic2[c] * 1.995f;
-                        } else {
-                            cic1[c] += 0.55f * (avg - cic1[c]);
-                            s = cic1[c] * 1.995f;
-                        }
-                        if (s > 1.0f) s = 1.0f;
-                        if (s < -1.0f) s = -1.0f;
-                        if (!((*ch_mask >> c) & 1)) s = 0.0f;
-                        pcm_frame[pcm_fill * ch + c] = s;
-                        if (meter_ms > 0) meter_sq[c] += (double)s * (double)s;
-                        ch_acc[c] = 0.0f;
+            }
+            free(fbuf);
+        } else {
+            fwrite("DSD ", 1, 4, out); fwrite(big_sz, 1, 8, out);
+            if (fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
+                for (uint32_t lsn = tr_start; lsn <= tr_end; lsn++) {
+                    if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
+                    uint8_t h = sec[pay_off];
+                    int n_pkts = (h >> 5) & 0x07;
+                    int n_frms = (h >> 2) & 0x07;
+                    int off = pay_off + 1;
+                    uint16_t pinfo[8];
+                    for (int pi = 0; pi < n_pkts; pi++) {
+                        pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
+                        off += 2;
                     }
-                    if (meter_ms > 0 && pcm_fill < EQ_FFT_N) {
-                        eq_mono[pcm_fill] = (pcm_frame[pcm_fill * ch] + pcm_frame[pcm_fill * ch + 1]) * 0.5f;
-                    }
-                    ch_acc_n = 0;
-                    pcm_fill++;
-                    if (pcm_fill >= FRAME_SAMPLES) {
-                        seq++;
-                        meter_samples += FRAME_SAMPLES;
-                        int nb = (ch == 6 && ms_enc)
-                            ? opus_multistream_encode_float(ms_enc, pcm_frame, FRAME_SAMPLES, pkt, (opus_int32)sizeof(pkt))
-                            : (st_enc ? opus_encode_float(st_enc, pcm_frame, FRAME_SAMPLES, pkt, (opus_int32)sizeof(pkt)) : -1);
-                        if (nb > 0) {
-                            int wl = bel2_format_write_frame(wire, sizeof(wire), stream_id, seq, (uint64_t)(seq - 1) * 20000ULL, pkt, (size_t)nb, true);
-                            if (wl > 0) {
-                                write_all_stdout(wire, (size_t)wl);
-                                total_wire += (uint64_t)wl;
-                            }
+                    off += n_frms * 3;
+                    for (int pi = 0; pi < n_pkts; pi++) {
+                        int dtype = (pinfo[pi] >> 11) & 0x07;
+                        int plen = pinfo[pi] & 0x07FF;
+                        if (off + plen > sec_size) plen = sec_size - off;
+                        if (dtype == 2 && plen > 0) {
+                            fwrite(sec + off, 1, (size_t)plen, out);
                         }
-                        pcm_fill = 0;
-                        uint64_t target_t = start_t + (seq > 3 ? (uint64_t)(seq - 3) * 20000ULL : 0ULL);
-                        uint64_t cur_t = now_us();
-                        if (target_t > cur_t) usleep((useconds_t)(target_t - cur_t));
-                        cur_t = now_us();
-                        double elapsed = (double)(cur_t - start_t) / 1000000.0;
-                        if (meter_ms > 0 && (meter_ms <= 20 || (cur_t - last_meter_t >= (uint64_t)meter_ms * 1000ULL))) {
-                            last_meter_t = cur_t;
-                            double kbps = (elapsed > 0.1) ? ((double)total_wire / 1024.0 / elapsed) : 0.0;
-                            double inv = 1.0 / (double)(meter_samples > 0 ? meter_samples : 1);
-                            compute_eq16(eq_mono, eq_bands);
-                            if (ch == 6) {
-                                fprintf(stderr, "[bel2-meter] %.1f %.3f %.3f %.3f %.3f %.3f %.3f | %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
-                                    kbps, sqrt(meter_sq[0]*inv), sqrt(meter_sq[1]*inv), sqrt(meter_sq[2]*inv),
-                                    sqrt(meter_sq[3]*inv), sqrt(meter_sq[4]*inv), sqrt(meter_sq[5]*inv),
-                                    eq_bands[0], eq_bands[1], eq_bands[2], eq_bands[3], eq_bands[4], eq_bands[5], eq_bands[6], eq_bands[7],
-                                    eq_bands[8], eq_bands[9], eq_bands[10], eq_bands[11], eq_bands[12], eq_bands[13], eq_bands[14], eq_bands[15]);
-                            } else {
-                                fprintf(stderr, "[bel2-meter] %.1f %.3f %.3f | %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
-                                    kbps, sqrt(meter_sq[0]*inv), sqrt(meter_sq[1]*inv),
-                                    eq_bands[0], eq_bands[1], eq_bands[2], eq_bands[3], eq_bands[4], eq_bands[5], eq_bands[6], eq_bands[7],
-                                    eq_bands[8], eq_bands[9], eq_bands[10], eq_bands[11], eq_bands[12], eq_bands[13], eq_bands[14], eq_bands[15]);
-                            }
-                            fflush(stderr);
-                            memset(meter_sq, 0, sizeof(meter_sq));
-                            meter_samples = 0;
-                        }
-                        if (max_seconds > 0.0 && elapsed >= max_seconds) {
-                            lsn = tr_end;
-                            break;
-                        }
+                        off += plen;
                     }
                 }
             }
         }
+        fclose(out);
+        fclose(fp);
+        _exit(0);
     }
 
-    write_all_stdout("\033\\", 2);
-    char end_seq[128];
-    int fl = bel2_format_flush(end_seq, sizeof(end_seq), stream_id);
-    if (fl > 0) write_all_stdout(end_seq, (size_t)fl);
-    int cl = bel2_format_close(end_seq, sizeof(end_seq), stream_id);
-    if (cl > 0) write_all_stdout(end_seq, (size_t)cl);
-    if (ms_enc) opus_multistream_encoder_destroy(ms_enc);
-    if (st_enc) opus_encoder_destroy(st_enc);
     fclose(fp);
-    return 0;
+    close(to_ff[0]);
+    close(to_ff[1]);
+    close(from_ff[1]);
+    (void)ff_pid;
+    (void)dmx_pid;
+    return fdopen(from_ff[0], "rb");
 }
 
 static void send_ctrl_state(uint32_t stream_id, float gain, bool muted, bool paused) {
@@ -1106,15 +1124,25 @@ int main(int argc, char **argv) {
         }
 
         int play_res = PLAY_EOF;
-        if (has_iso_ext(input_src)) {
-            play_sacd_iso(input_src, stream_id, gain, captions, debug, meter_ms,
-                sacd_prefer_mc || (surround_ch >= 6), dsd_hq, sacd_track,
-                ctrl_stdin, &ch_mask, max_seconds);
-            goto track_advance;
-        }
         FILE *in_fp = stdin;
         bool using_popen = false;
-    if (yt_url) {
+        bool using_fclose = false;
+        int eff_surround_ch = surround_ch;
+        if (has_iso_ext(input_src)) {
+            char sacd_eq[256] = {0};
+            if (has_eq) {
+                snprintf(sacd_eq, sizeof(sacd_eq),
+                    "-af \"volume=+6dB,bass=g=%.1f:f=110:w=0.6,equalizer=f=1000:width_type=o:width=1.4:g=%.1f,treble=g=%.1f:f=6000:w=0.6\"",
+                    eq_bass, eq_mid, eq_treble);
+            }
+            int sacd_ch = 2;
+            in_fp = open_sacd_iso_pcm_pipe(input_src, sacd_prefer_mc || (surround_ch >= 6),
+                sacd_track, &sacd_ch, sacd_eq, debug);
+            if (!in_fp) goto track_advance;
+            using_fclose = true;
+            eff_surround_ch = (sacd_ch == 6) ? 6 : 0;
+            (void)dsd_hq;
+        } else if (yt_url) {
         const char *ac_arg = (surround_ch == 8) ? "-ac 8 -channel_layout 7.1"
                            : ((surround_ch == 6) ? "-ac 6 -channel_layout 5.1" : "-ac 2");
         const char *yt_fmt = (surround_ch >= 6) ? "bestaudio[audio_channels>=6]/bestaudio" : "bestaudio";
@@ -1179,24 +1207,26 @@ int main(int argc, char **argv) {
         using_popen = true;
     }
 
-    if (surround_ch == 6 || surround_ch == 8) {
+    if (eff_surround_ch == 6 || eff_surround_ch == 8) {
+        int cur_surround_ch = eff_surround_ch;
         int err = 0;
         unsigned char map51[6] = {0, 4, 1, 2, 3, 5};
         unsigned char map71[8] = {0, 6, 1, 2, 3, 4, 5, 7};
-        OpusMSEncoder *ms_enc = (surround_ch == 8)
+        OpusMSEncoder *ms_enc = (cur_surround_ch == 8)
             ? opus_multistream_encoder_create(SAMPLE_RATE, 8, 5, 3, map71, OPUS_APPLICATION_AUDIO, &err)
             : opus_multistream_encoder_create(SAMPLE_RATE, 6, 4, 2, map51, OPUS_APPLICATION_AUDIO, &err);
         if (err != OPUS_OK || !ms_enc) {
             fprintf(stderr, "opus_multistream_encoder_create failed: %d\n", err);
             if (using_popen) pclose(in_fp);
+            if (using_fclose) fclose(in_fp);
             return 1;
         }
         opus_multistream_encoder_ctl(ms_enc, OPUS_SET_BITRATE(bitrate));
-        const char *y_str = (surround_ch == 8) ? "7.1" : "5.1";
+        const char *y_str = (cur_surround_ch == 8) ? "7.1" : "5.1";
         char open_seq[256];
         int olen = snprintf(open_seq, sizeof(open_seq),
             "\033_Aa=o,i=%u,d=out,f=opus,r=48000,c=%d,y=%s,l=60,g=%.2f,t=d,q=2\033\\",
-            (unsigned)stream_id, surround_ch, y_str, gain);
+            (unsigned)stream_id, cur_surround_ch, y_str, gain);
         write_all_stdout(open_seq, (size_t)olen);
         int16_t raw_mc[FRAME_SAMPLES * 8];
         float f_mc[FRAME_SAMPLES * 8];
@@ -1218,10 +1248,10 @@ int main(int argc, char **argv) {
         int silent_mc_frames = 0;
         float pl2_lfe_lp = 0.0f;
         float pl2_prev_diff = 0.0f;
-        size_t need_bytes = (size_t)(FRAME_SAMPLES * surround_ch * 2);
+        size_t need_bytes = (size_t)(FRAME_SAMPLES * cur_surround_ch * 2);
         if (debug) {
             fprintf(stderr, "[bel2-play] start: %s | out=%s Opus Multistream (%dch, 48kHz, %dkbps) | t=d | id=%u | gain=%.2f\n",
-                title, y_str, surround_ch, bitrate / 1000, (unsigned)stream_id, gain);
+                title, y_str, cur_surround_ch, bitrate / 1000, (unsigned)stream_id, gain);
             fflush(stderr);
         }
         if (captions) {
@@ -1425,6 +1455,7 @@ int main(int argc, char **argv) {
         if (cl > 0) write_all_stdout(end_seq, (size_t)cl);
         opus_multistream_encoder_destroy(ms_enc);
         if (using_popen) pclose(in_fp);
+        if (using_fclose) fclose(in_fp);
         goto track_advance;
     }
 
@@ -1689,6 +1720,7 @@ int main(int argc, char **argv) {
     }
     if (enc) opus_encoder_destroy(enc);
     if (using_popen) pclose(in_fp);
+    if (using_fclose) fclose(in_fp);
 
 track_advance:
     if (g_stop || play_res == PLAY_QUIT || pl_count == 0) {

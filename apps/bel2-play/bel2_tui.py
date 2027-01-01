@@ -93,7 +93,7 @@ def parse_m3u8(path: str):
 
 
 def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
-    """Parse ScarletBook Master TOC + Area TOC + SACDTRL1 (+ SACDTTxt if present) from an SACD .iso."""
+    """Parse ScarletBook Master TOC + Area TOC + SACDTRL1 (+ SACDTTxt titles) from an SACD .iso."""
     tracks = []
     if not os.path.exists(iso_path):
         return tracks
@@ -120,27 +120,38 @@ def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
             if len(at) < sec_size:
                 return tracks
             is_mc = at[pay_off : pay_off + 8] == b"MULCHTOC"
-            area_tag = "5.1 SACD" if is_mc else "2.0 SACD"
-            tr_count = min(99, at[pay_off + 44])
-            # Optional SACDTTxt track titles (search sectors area_lsn+2..area_lsn+8)
+            ch = at[pay_off + 34]
+            area_tag = f"{'5.1' if ch >= 6 else ('5.0' if ch == 5 else '2.0')} SACD"
+            tr_count = min(99, at[pay_off + 69])
+            toc_sz = min(64, int.from_bytes(at[pay_off + 10 : pay_off + 12], "big"))
+            # Optional SACDTTxt track titles (search inside area TOC)
             titles = {}
-            for delta in range(2, 9):
+            for delta in range(2, max(10, toc_sz)):
                 f.seek((area_lsn + delta) * sec_size)
                 tx = f.read(sec_size)
                 if len(tx) == sec_size and tx[pay_off : pay_off + 8] == b"SACDTTxt":
+                    # Read 3 consecutive sectors for the string pool (offsets often start at 0x1000)
+                    f.seek((area_lsn + delta) * sec_size)
+                    pool_raw = b"".join(f.read(sec_size)[pay_off:] for _ in range(4))
                     for ti in range(tr_count):
                         p_off = int.from_bytes(tx[pay_off + 8 + ti * 2 : pay_off + 10 + ti * 2], "big")
-                        if 8 <= p_off < sec_size - pay_off - 4:
-                            raw_s = tx[pay_off + p_off : pay_off + p_off + 64].split(b"\x00", 1)[0]
+                        if 8 <= p_off < len(pool_raw) - 4:
+                            # Skip 4-byte item header if present or read null-terminated ASCII/Latin-1
+                            chunk = pool_raw[p_off : p_off + 96]
+                            # Strip leading control/type bytes (ScarletBook track text items start with 0x01 0x00 ..)
+                            start_i = 0
+                            while start_i < len(chunk) and (chunk[start_i] < 32 or chunk[start_i] > 126):
+                                start_i += 1
+                            raw_s = chunk[start_i:].split(b"\x00", 1)[0]
                             name = raw_s.decode("latin-1", errors="replace").strip()
-                            if name:
+                            if len(name) >= 2:
                                 titles[ti + 1] = name
                     break
             # Read SACDTRL1 at area_lsn + 1 for durations
             f.seek((area_lsn + 1) * sec_size)
             trl = f.read(sec_size)
             has_trl = (len(trl) == sec_size and trl[pay_off : pay_off + 8] == b"SACDTRL1")
-            len_off = (pay_off + 8 + 255 * 4) if (sec_size >= pay_off + 8 + 255 * 4 + tr_count * 4) else (pay_off + 8 + tr_count * 4)
+            len_off = pay_off + 8 + 255 * 4
             base_name = os.path.splitext(os.path.basename(iso_path))[0]
             for ti in range(max(1, tr_count)):
                 dur_str = ""
@@ -149,14 +160,23 @@ def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
                     secs = l_lsn // (225 if is_mc else 75)
                     if secs > 0:
                         dur_str = f" ({secs // 60:d}:{secs % 60:02d})"
-                t_title = titles.get(ti + 1, f"{base_name} - Track {ti + 1:02d}")
+                t_title = titles.get(ti + 1, f"Track {ti + 1:02d}")
                 tracks.append({
                     "src": iso_path,
-                    "title": f"[{area_tag}] {t_title}{dur_str}",
+                    "title": f"[{area_tag}] {base_name} - {t_title}{dur_str}",
                     "sacd_track": ti + 1,
                 })
     except Exception:
         pass
+    return tracks
+
+
+def scan_sacd_directory(dir_path: str, prefer_mc: bool = True):
+    tracks = []
+    for root, _, files in os.walk(dir_path):
+        for fn in sorted(files):
+            if fn.lower().endswith(".iso"):
+                tracks.extend(parse_sacd_iso_tracks(os.path.join(root, fn), prefer_mc=prefer_mc))
     return tracks
 
 
@@ -1475,7 +1495,9 @@ def main():
         elif not a.startswith("-"):
             pl_path = os.path.expanduser(a)
 
-    if pl_path.lower().endswith((".m3u8", ".m3u")):
+    if os.path.isdir(pl_path):
+        tracks = scan_sacd_directory(pl_path, prefer_mc=(mode_flag != "--stereo"))
+    elif pl_path.lower().endswith((".m3u8", ".m3u")):
         tracks = parse_m3u8(pl_path)
     elif pl_path.lower().endswith(".iso") and os.path.exists(pl_path):
         tracks = parse_sacd_iso_tracks(pl_path, prefer_mc=(mode_flag != "--stereo"))
