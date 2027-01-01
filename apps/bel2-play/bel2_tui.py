@@ -139,7 +139,9 @@ def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
                 is_mc = at[pay_off : pay_off + 8] == b"MULCHTOC"
                 if not is_mc and at[pay_off : pay_off + 8] != b"TWOCHTOC":
                     continue
-                ch = at[pay_off + 34]
+                ch = at[pay_off + 32]
+                if ch < 2:
+                    ch = 6 if is_mc else 2
                 area_tag = f"{'5.1' if ch >= 6 else ('5.0' if ch == 5 else '2.0')} SACD"
                 tr_count = min(99, at[pay_off + 69])
                 toc_sz = min(64, int.from_bytes(at[pay_off + 10 : pay_off + 12], "big"))
@@ -163,19 +165,19 @@ def parse_sacd_iso_tracks(iso_path: str, prefer_mc: bool = True):
                                 if len(name) >= 2:
                                     titles[ti + 1] = name
                         break
-                # Read SACDTRL1 at area_lsn + 1 for durations
-                f.seek((area_lsn + 1) * sec_size)
-                trl = f.read(sec_size)
-                has_trl = (len(trl) == sec_size and trl[pay_off : pay_off + 8] == b"SACDTRL1")
+                # Read SACDTRL2 at area_lsn + 2 for exact MM:SS track durations (present on 100% of ScarletBook discs)
+                f.seek((area_lsn + 2) * sec_size)
+                trl2 = f.read(sec_size)
+                has_trl2 = (len(trl2) == sec_size and trl2[pay_off : pay_off + 8] == b"SACDTRL2")
                 len_off = pay_off + 8 + 255 * 4
-                alb_key = f"{base_name}::{area_code}"
+                alb_key = f"{iso_path}::{area_code}"
                 for ti in range(max(1, tr_count)):
                     dur_str = ""
-                    if has_trl and len_off + (ti + 1) * 4 <= sec_size:
-                        l_lsn = int.from_bytes(trl[len_off + ti * 4 : len_off + (ti + 1) * 4], "big")
-                        secs = l_lsn // (225 if is_mc else 75)
-                        if secs > 0:
-                            dur_str = f" ({secs // 60:d}:{secs % 60:02d})"
+                    if has_trl2 and len_off + (ti + 1) * 4 <= sec_size:
+                        lm = trl2[len_off + ti * 4]
+                        ls = trl2[len_off + ti * 4 + 1]
+                        if lm > 0 or ls > 0:
+                            dur_str = f" ({lm:d}:{ls:02d})"
                     t_title = titles.get(ti + 1, f"Track {ti + 1:02d}")
                     tracks.append({
                         "src": iso_path,
@@ -1232,7 +1234,7 @@ class Bel2TuiPlayer:
         elif self.view_mode == "albums":
             stdscr.addnstr(1, 0, f" [ALBUMS: {len(self.albums)} discs] {self.playlist_name}  (Enter: open album, Tab: all tracks, f: MC-only, /: find)".ljust(w), w, c_dim)
         elif self.selected_album:
-            sel_disp = self.selected_album.split("::", 1)[0]
+            sel_disp = self.tracks[0].get("album") if self.tracks else os.path.splitext(os.path.basename(self.selected_album.split("::", 1)[0]))[0]
             sel_area = self.tracks[0].get("area_tag", "") if self.tracks else ""
             dual_hint = " | d: switch 5.1/2.0" if (self.tracks and self.tracks[0].get("dual_area")) else ""
             stdscr.addnstr(1, 0, f" [ALBUM] {sel_disp} [{sel_area}] ({len(self.tracks)} tr)  (Tab/Bksp: albums{dual_hint})".ljust(w), w, c_dim)
@@ -1602,7 +1604,7 @@ class Bel2TuiPlayer:
                         cur_item = self.tracks[self.cursor]
                     if cur_item and cur_item.get("dual_area") and cur_item.get("sacd_area"):
                         target_area = "stereo" if cur_item["sacd_area"] == "mc" else "mc"
-                        target_key = f"{cur_item['album']}::{target_area}"
+                        target_key = f"{cur_item['src']}::{target_area}"
                         target_tr = cur_item.get("sacd_track", 1)
                         if target_area == "stereo" and self.mc_only:
                             self.mc_only = False

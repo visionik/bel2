@@ -618,7 +618,7 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
         return NULL;
     }
     bool is_mc = (memcmp(sec + pay_off, "MULCHTOC", 8) == 0);
-    int ch = sec[pay_off + 34];
+    int ch = sec[pay_off + 32];
     if (ch < 2) ch = is_mc ? 6 : 2;
     if (ch > 6) ch = 6;
     int tr_count = sec[pay_off + 69];
