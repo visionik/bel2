@@ -510,6 +510,8 @@ typedef struct {
     void (*machine_free)(void *);
     verin_val_t (*tbuf_wrap_ro)(void *, const void *, int32_t, int32_t);
     verin_val_t (*dsd64_to_s24)(void *, verin_val_t, double, double, bool);
+    double (*stream_reset)(void *, double, bool);
+    verin_val_t (*stream_push_s24)(void *, verin_val_t, double, double, bool);
 } vest_audio_api_t;
 
 static bool vest_audio_load(vest_audio_api_t *api) {
@@ -529,12 +531,15 @@ static bool vest_audio_load(vest_audio_api_t *api) {
         if (api->dl) break;
     }
     if (!api->dl) return false;
-    api->machine_new   = (void *(*)(int64_t, uint8_t))dlsym(api->dl, "vest_audio_machine_new");
-    api->machine_start = (void (*)(void *))dlsym(api->dl, "vest_audio_machine_start");
-    api->machine_free  = (void (*)(void *))dlsym(api->dl, "vest_audio_machine_free");
-    api->tbuf_wrap_ro  = (verin_val_t (*)(void *, const void *, int32_t, int32_t))dlsym(api->dl, "verin_tbuf_wrap_readonly");
-    api->dsd64_to_s24  = (verin_val_t (*)(void *, verin_val_t, double, double, bool))dlsym(api->dl, "vest_audio_dsd64ToS24LeBlock");
-    if (!api->machine_new || !api->machine_start || !api->machine_free || !api->tbuf_wrap_ro || !api->dsd64_to_s24) {
+    api->machine_new     = (void *(*)(int64_t, uint8_t))dlsym(api->dl, "vest_audio_machine_new");
+    api->machine_start   = (void (*)(void *))dlsym(api->dl, "vest_audio_machine_start");
+    api->machine_free    = (void (*)(void *))dlsym(api->dl, "vest_audio_machine_free");
+    api->tbuf_wrap_ro    = (verin_val_t (*)(void *, const void *, int32_t, int32_t))dlsym(api->dl, "verin_tbuf_wrap_readonly");
+    api->dsd64_to_s24    = (verin_val_t (*)(void *, verin_val_t, double, double, bool))dlsym(api->dl, "vest_audio_dsd64ToS24LeBlock");
+    api->stream_reset    = (double (*)(void *, double, bool))dlsym(api->dl, "vest_audio_dsd64StreamReset");
+    api->stream_push_s24 = (verin_val_t (*)(void *, verin_val_t, double, double, bool))dlsym(api->dl, "vest_audio_dsd64StreamPushS24Le");
+    if (!api->machine_new || !api->machine_start || !api->machine_free || !api->tbuf_wrap_ro ||
+        (!api->stream_push_s24 && !api->dsd64_to_s24)) {
         dlclose(api->dl);
         api->dl = NULL;
         return false;
@@ -556,23 +561,28 @@ static int run_dsd_benchmark(int target_sr, bool hq_mode) {
     if (!dsd) return 1;
     for (size_t i = 0; i < chunk_bytes; i++) dsd[i] = (uint8_t)((i & 1) ? 0x69 : 0x96);
 
+    /* Create ONE persistent VerinMachine and precompute cached byte-LUT + 64-phase polyphase table */
+    void *m = api.machine_new(0, 1);
+    api.machine_start(m);
+    if (api.stream_reset) api.stream_reset(m, (double)target_sr, hq_mode);
+
     uint64_t t0 = now_us();
     size_t total_out = 0;
     for (int ci = 0; ci < n_chunks; ci++) {
-        void *m = api.machine_new(0, 1);
-        api.machine_start(m);
         verin_val_t in_v = api.tbuf_wrap_ro(m, dsd, (int32_t)chunk_bytes, 0);
-        verin_val_t out_v = api.dsd64_to_s24(m, in_v, (double)ch, (double)target_sr, hq_mode);
+        verin_val_t out_v = api.stream_push_s24
+            ? api.stream_push_s24(m, in_v, (double)ch, (double)target_sr, hq_mode)
+            : api.dsd64_to_s24(m, in_v, (double)ch, (double)target_sr, hq_mode);
         if ((out_v & 0xffff000000000000ULL) == 0xfffe000000000000ULL) {
             const verin_tbuf_t *tb = (const verin_tbuf_t *)(uintptr_t)(out_v & 0x0000ffffffffffffULL);
             if (tb && tb->data) total_out += (size_t)tb->len * (size_t)tb->elem_size;
         }
-        api.machine_free(m);
     }
     uint64_t dt_us = now_us() - t0;
+    api.machine_free(m);
     double ms = (double)dt_us / 1000.0;
     double rt = (ms > 0.0) ? (1000.0 / ms) : 0.0;
-    printf("[bench-dsd] Verin libvest_audio (%s, 256-tap f64 Kaiser byte-LUT -> %d Hz s24le 2ch): 1.0s audio in %.1f ms (%.2fx real-time, %zu bytes out)\n",
+    printf("[bench-dsd] Verin libvest_audio (%s, cached 256-tap byte-LUT + 64-phase polyphase -> %d Hz s24le 2ch): 1.0s audio in %.1f ms (%.2fx real-time, %zu bytes out)\n",
         hq_mode ? "hq" : "fast", target_sr, ms, rt, total_out);
     free(dsd);
     dlclose(api.dl);
@@ -666,9 +676,12 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
                 if (cpid == 0) {
                     close(pfd[0]);
                     int sr = (target_sr > 0) ? target_sr : 88200;
-                    const size_t blk_cap = (size_t)ch * 4 * 256; /* 256 base-rate frames per chunk */
+                    const size_t blk_cap = (size_t)ch * 4 * 512; /* 512 base-rate frames per chunk */
                     uint8_t *blk = (uint8_t *)malloc(blk_cap);
                     size_t blk_len = 0;
+                    void *vm = vapi.machine_new(0, 1);
+                    vapi.machine_start(vm);
+                    if (vapi.stream_reset) vapi.stream_reset(vm, (double)sr, hq_mode);
                     if (blk && fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
                         for (uint32_t lsn = tr_start; lsn <= tr_end; lsn++) {
                             if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
@@ -697,18 +710,17 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
                                         srcp += take;
                                         rem -= take;
                                         if (blk_len == blk_cap) {
-                                            void *m = vapi.machine_new(0, 1);
-                                            vapi.machine_start(m);
-                                            verin_val_t inv = vapi.tbuf_wrap_ro(m, blk, (int32_t)blk_len, 0);
-                                            verin_val_t outv = vapi.dsd64_to_s24(m, inv, (double)ch, (double)sr, hq_mode);
+                                            verin_val_t inv = vapi.tbuf_wrap_ro(vm, blk, (int32_t)blk_len, 0);
+                                            verin_val_t outv = vapi.stream_push_s24
+                                                ? vapi.stream_push_s24(vm, inv, (double)ch, (double)sr, hq_mode)
+                                                : vapi.dsd64_to_s24(vm, inv, (double)ch, (double)sr, hq_mode);
                                             if ((outv & 0xffff000000000000ULL) == 0xfffe000000000000ULL) {
                                                 const verin_tbuf_t *tb = (const verin_tbuf_t *)(uintptr_t)(outv & 0x0000ffffffffffffULL);
                                                 if (tb && tb->data && tb->len > 0) {
                                                     size_t nb = (size_t)tb->len * (size_t)tb->elem_size;
-                                                    if (write(pfd[1], tb->data, nb) < 0) { vapi.machine_free(m); _exit(0); }
+                                                    if (write(pfd[1], tb->data, nb) < 0) { vapi.machine_free(vm); _exit(0); }
                                                 }
                                             }
-                                            vapi.machine_free(m);
                                             blk_len = 0;
                                         }
                                     }
@@ -717,6 +729,7 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
                             }
                         }
                     }
+                    vapi.machine_free(vm);
                     free(blk);
                     close(pfd[1]);
                     fclose(fp);
