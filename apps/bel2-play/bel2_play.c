@@ -974,7 +974,7 @@ int main(int argc, char **argv) {
     float eq_bass = 0.0f, eq_mid = 0.0f, eq_treble = 0.0f;
     bool has_eq = false;
     bool dsd_hq = true;
-    bool sacd_prefer_mc = false;
+    int sacd_area_override = -1; /* -1=auto (mc if --51/--71), 0=stereo, 1=mc */
     int sacd_track = 0;
     uint16_t ch_mask = 0x03FF; /* channels 1..10 all enabled */
     bool ctrl_stdin = false;
@@ -1045,7 +1045,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--dsd-mode") == 0 && i + 1 < argc) {
             dsd_hq = (strcmp(argv[++i], "fast") != 0);
         } else if (strcmp(argv[i], "--sacd-area") == 0 && i + 1 < argc) {
-            sacd_prefer_mc = (strcmp(argv[++i], "mc") == 0);
+            sacd_area_override = (strcmp(argv[++i], "mc") == 0) ? 1 : 0;
         } else if (strcmp(argv[i], "--sacd-track") == 0 && i + 1 < argc) {
             sacd_track = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ch-mask") == 0 && i + 1 < argc) {
@@ -1191,7 +1191,8 @@ int main(int argc, char **argv) {
             int sacd_ch = 2;
             const char *ff_out_fmt = (sample_fmt == FMT_F32LE) ? "f32le"
                                    : ((sample_fmt == FMT_S24LE || sample_fmt == FMT_DOP) ? "s24le" : "s16le");
-            in_fp = open_sacd_iso_pcm_pipe(input_src, sacd_prefer_mc || (surround_ch >= 6),
+            bool want_mc = (sacd_area_override >= 0) ? (sacd_area_override == 1) : (surround_ch >= 6);
+            in_fp = open_sacd_iso_pcm_pipe(input_src, want_mc,
                 sacd_track, &sacd_ch, hires_rate > 0 ? hires_rate : SAMPLE_RATE,
                 ff_out_fmt, dsd_hq, dsd_dop ? "-af \"volume=0dB\"" : sacd_eq, debug);
             if (!in_fp) goto track_advance;
