@@ -1786,7 +1786,7 @@ def main():
             mc_only = True
         elif a == "--hires" or a.startswith("--hires="):
             extra_play_args.append(a)
-        elif a in ("--rate", "--fmt", "--dsd-out", "--dsd-mode") and i + 1 < len(argv):
+        elif a in ("--rate", "--fmt", "--dsd-out", "--dsd-mode", "--dsd-engine") and i + 1 < len(argv):
             extra_play_args.extend([a, argv[i + 1]])
             i += 1
         elif a in ("-h", "--help"):

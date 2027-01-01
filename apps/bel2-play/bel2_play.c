@@ -9,6 +9,7 @@
  *   - mpd audio_output { type "pipe" command "bel2-play --opus --no-captions" }
  */
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -493,13 +494,98 @@ static uint32_t sacd_u32be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* Optional runtime dlopen bridge to pure-Verin libvest_audio.dylib (256-tap f64 Kaiser byte-LUT FIR) */
+typedef uint64_t verin_val_t;
+typedef struct {
+    uint32_t rc, len, cap, flags;
+    uint8_t elem_kind, elem_size;
+    uint16_t _pad;
+    uint8_t *data;
+} verin_tbuf_t;
+
+typedef struct {
+    void *dl;
+    void *(*machine_new)(int64_t, uint8_t);
+    void (*machine_start)(void *);
+    void (*machine_free)(void *);
+    verin_val_t (*tbuf_wrap_ro)(void *, const void *, int32_t, int32_t);
+    verin_val_t (*dsd64_to_s24)(void *, verin_val_t, double, double, bool);
+} vest_audio_api_t;
+
+static bool vest_audio_load(vest_audio_api_t *api) {
+    memset(api, 0, sizeof(*api));
+    char home_lib[512] = {0};
+    const char *home = getenv("HOME");
+    if (home) snprintf(home_lib, sizeof(home_lib), "%s/.local/lib/libvest_audio.dylib", home);
+    const char *cands[4] = {
+        home_lib[0] ? home_lib : NULL,
+        "/Users/visionik/Projects/deftco/vest-audio/build/libvest_audio.dylib",
+        "./libvest_audio.dylib",
+        "libvest_audio.dylib"
+    };
+    for (int i = 0; i < 4; i++) {
+        if (!cands[i]) continue;
+        api->dl = dlopen(cands[i], RTLD_LAZY);
+        if (api->dl) break;
+    }
+    if (!api->dl) return false;
+    api->machine_new   = (void *(*)(int64_t, uint8_t))dlsym(api->dl, "vest_audio_machine_new");
+    api->machine_start = (void (*)(void *))dlsym(api->dl, "vest_audio_machine_start");
+    api->machine_free  = (void (*)(void *))dlsym(api->dl, "vest_audio_machine_free");
+    api->tbuf_wrap_ro  = (verin_val_t (*)(void *, const void *, int32_t, int32_t))dlsym(api->dl, "verin_tbuf_wrap_readonly");
+    api->dsd64_to_s24  = (verin_val_t (*)(void *, verin_val_t, double, double, bool))dlsym(api->dl, "vest_audio_dsd64ToS24LeBlock");
+    if (!api->machine_new || !api->machine_start || !api->machine_free || !api->tbuf_wrap_ro || !api->dsd64_to_s24) {
+        dlclose(api->dl);
+        api->dl = NULL;
+        return false;
+    }
+    return true;
+}
+
+static int run_dsd_benchmark(int target_sr, bool hq_mode) {
+    vest_audio_api_t api;
+    if (!vest_audio_load(&api)) {
+        fprintf(stderr, "[bench-dsd] ERROR: could not dlopen libvest_audio.dylib\n");
+        return 1;
+    }
+    /* 1.0 second of stereo DSD64 (2.8224 MHz * 2ch / 8 = 705,600 bytes) in 14,112-byte (20ms) chunks */
+    const int ch = 2;
+    const size_t chunk_bytes = 14112; /* 20 ms stereo DSD64 */
+    const int n_chunks = 50;          /* 1.000 s total */
+    uint8_t *dsd = (uint8_t *)malloc(chunk_bytes);
+    if (!dsd) return 1;
+    for (size_t i = 0; i < chunk_bytes; i++) dsd[i] = (uint8_t)((i & 1) ? 0x69 : 0x96);
+
+    uint64_t t0 = now_us();
+    size_t total_out = 0;
+    for (int ci = 0; ci < n_chunks; ci++) {
+        void *m = api.machine_new(0, 1);
+        api.machine_start(m);
+        verin_val_t in_v = api.tbuf_wrap_ro(m, dsd, (int32_t)chunk_bytes, 0);
+        verin_val_t out_v = api.dsd64_to_s24(m, in_v, (double)ch, (double)target_sr, hq_mode);
+        if ((out_v & 0xffff000000000000ULL) == 0xfffe000000000000ULL) {
+            const verin_tbuf_t *tb = (const verin_tbuf_t *)(uintptr_t)(out_v & 0x0000ffffffffffffULL);
+            if (tb && tb->data) total_out += (size_t)tb->len * (size_t)tb->elem_size;
+        }
+        api.machine_free(m);
+    }
+    uint64_t dt_us = now_us() - t0;
+    double ms = (double)dt_us / 1000.0;
+    double rt = (ms > 0.0) ? (1000.0 / ms) : 0.0;
+    printf("[bench-dsd] Verin libvest_audio (%s, 256-tap f64 Kaiser byte-LUT -> %d Hz s24le 2ch): 1.0s audio in %.1f ms (%.2fx real-time, %zu bytes out)\n",
+        hq_mode ? "hq" : "fast", target_sr, ms, rt, total_out);
+    free(dsd);
+    dlclose(api.dl);
+    return 0;
+}
+
 static void poll_ctrl_pipe_mask(bool ctrl_stdin, uint16_t *ch_mask);
 
 /* Demux a single SACD .iso track (raw DSD64 or lossless 5.1/2.0 DST) into a temporary
- * seekable DSDIFF (.dff) and stream 48 kHz s16le PCM from ffmpeg (auto-unlinks temp .dff). */
+ * seekable DSDIFF (.dff) and stream PCM from ffmpeg, OR decode raw DSD64 directly via Verin libvest_audio.dylib. */
 static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sacd_track,
                                     int *out_ch, int target_sr, const char *ff_fmt, bool hq_mode,
-                                    const char *eq_arg, bool debug) {
+                                    bool use_verin_dsd, const char *eq_arg, bool debug) {
     FILE *fp = fopen(iso_path, "rb");
     if (!fp) {
         perror("fopen sacd iso");
@@ -562,12 +648,91 @@ static FILE *open_sacd_iso_pcm_pipe(const char *iso_path, bool prefer_mc, int sa
         is_dst = (sec[pay_off] & 0x01) != 0;
     }
     if (debug) {
-        fprintf(stderr, "[bel2-play] src: SACD %s (%dch %s) | track %d/%d | LSN %u..%u\n",
+        fprintf(stderr, "[bel2-play] src: SACD %s (%dch %s, engine=%s) | track %d/%d | LSN %u..%u\n",
             is_mc ? "5.1 MC" : "2.0 Stereo", ch, is_dst ? "DST lossless" : "raw DSD64",
+            (use_verin_dsd && !is_dst) ? "verin-256tap-f64" : "ffmpeg",
             target_tr, tr_count, (unsigned)tr_start, (unsigned)tr_end);
         fflush(stderr);
     }
     *out_ch = (ch >= 5) ? 6 : 2;
+
+    /* Direct pure-Verin libvest_audio.dylib streaming path for raw DSD64 (zero temp .dff, zero ffmpeg) */
+    if (use_verin_dsd && !is_dst && ff_fmt && strcmp(ff_fmt, "s24le") == 0) {
+        vest_audio_api_t vapi;
+        if (vest_audio_load(&vapi)) {
+            int pfd[2];
+            if (pipe(pfd) == 0) {
+                pid_t cpid = fork();
+                if (cpid == 0) {
+                    close(pfd[0]);
+                    int sr = (target_sr > 0) ? target_sr : 88200;
+                    const size_t blk_cap = (size_t)ch * 4 * 256; /* 256 base-rate frames per chunk */
+                    uint8_t *blk = (uint8_t *)malloc(blk_cap);
+                    size_t blk_len = 0;
+                    if (blk && fseeko(fp, (off_t)tr_start * sec_size, SEEK_SET) == 0) {
+                        for (uint32_t lsn = tr_start; lsn <= tr_end; lsn++) {
+                            if (fread(sec, 1, (size_t)sec_size, fp) != (size_t)sec_size) break;
+                            uint8_t h = sec[pay_off];
+                            int n_pkts = (h >> 5) & 0x07;
+                            int n_frms = (h >> 2) & 0x07;
+                            int off = pay_off + 1;
+                            uint16_t pinfo[8];
+                            for (int pi = 0; pi < n_pkts; pi++) {
+                                pinfo[pi] = (uint16_t)(((uint16_t)sec[off] << 8) | sec[off + 1]);
+                                off += 2;
+                            }
+                            off += n_frms * 3;
+                            for (int pi = 0; pi < n_pkts; pi++) {
+                                int dtype = (pinfo[pi] >> 11) & 0x07;
+                                int plen = pinfo[pi] & 0x07FF;
+                                if (off + plen > sec_size) plen = sec_size - off;
+                                if (dtype == 2 && plen > 0) {
+                                    size_t rem = (size_t)plen;
+                                    const uint8_t *srcp = sec + off;
+                                    while (rem > 0) {
+                                        size_t room = blk_cap - blk_len;
+                                        size_t take = (rem < room) ? rem : room;
+                                        memcpy(blk + blk_len, srcp, take);
+                                        blk_len += take;
+                                        srcp += take;
+                                        rem -= take;
+                                        if (blk_len == blk_cap) {
+                                            void *m = vapi.machine_new(0, 1);
+                                            vapi.machine_start(m);
+                                            verin_val_t inv = vapi.tbuf_wrap_ro(m, blk, (int32_t)blk_len, 0);
+                                            verin_val_t outv = vapi.dsd64_to_s24(m, inv, (double)ch, (double)sr, hq_mode);
+                                            if ((outv & 0xffff000000000000ULL) == 0xfffe000000000000ULL) {
+                                                const verin_tbuf_t *tb = (const verin_tbuf_t *)(uintptr_t)(outv & 0x0000ffffffffffffULL);
+                                                if (tb && tb->data && tb->len > 0) {
+                                                    size_t nb = (size_t)tb->len * (size_t)tb->elem_size;
+                                                    if (write(pfd[1], tb->data, nb) < 0) { vapi.machine_free(m); _exit(0); }
+                                                }
+                                            }
+                                            vapi.machine_free(m);
+                                            blk_len = 0;
+                                        }
+                                    }
+                                }
+                                off += plen;
+                            }
+                        }
+                    }
+                    free(blk);
+                    close(pfd[1]);
+                    fclose(fp);
+                    _exit(0);
+                } else if (cpid > 0) {
+                    close(pfd[1]);
+                    fclose(fp);
+                    dlclose(vapi.dl);
+                    return fdopen(pfd[0], "r");
+                }
+                close(pfd[0]);
+                close(pfd[1]);
+            }
+            dlclose(vapi.dl);
+        }
+    }
 
     char dff_path[128];
     snprintf(dff_path, sizeof(dff_path), "/tmp/bel2_sacd_%d_%d.dff", (int)getpid(), target_tr);
@@ -974,6 +1139,8 @@ int main(int argc, char **argv) {
     float eq_bass = 0.0f, eq_mid = 0.0f, eq_treble = 0.0f;
     bool has_eq = false;
     bool dsd_hq = true;
+    bool use_verin_dsd = false;
+    bool do_bench_dsd = false;
     int sacd_area_override = -1; /* -1=auto (mc if --51/--71), 0=stereo, 1=mc */
     int sacd_track = 0;
     uint16_t ch_mask = 0x03FF; /* channels 1..10 all enabled */
@@ -1044,6 +1211,10 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--dsd-mode") == 0 && i + 1 < argc) {
             dsd_hq = (strcmp(argv[++i], "fast") != 0);
+        } else if (strcmp(argv[i], "--dsd-engine") == 0 && i + 1 < argc) {
+            use_verin_dsd = (strcmp(argv[++i], "verin") == 0);
+        } else if (strcmp(argv[i], "--bench-dsd") == 0) {
+            do_bench_dsd = true;
         } else if (strcmp(argv[i], "--sacd-area") == 0 && i + 1 < argc) {
             sacd_area_override = (strcmp(argv[++i], "mc") == 0) ? 1 : 0;
         } else if (strcmp(argv[i], "--sacd-track") == 0 && i + 1 < argc) {
@@ -1135,6 +1306,9 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
 
+    if (do_bench_dsd) {
+        return run_dsd_benchmark(hires_rate > 0 ? hires_rate : 88200, dsd_hq);
+    }
     if (mic_loopback) {
         return run_mic_loopback(stream_id, gain, captions);
     }
@@ -1194,7 +1368,7 @@ int main(int argc, char **argv) {
             bool want_mc = (sacd_area_override >= 0) ? (sacd_area_override == 1) : (surround_ch >= 6);
             in_fp = open_sacd_iso_pcm_pipe(input_src, want_mc,
                 sacd_track, &sacd_ch, hires_rate > 0 ? hires_rate : SAMPLE_RATE,
-                ff_out_fmt, dsd_hq, dsd_dop ? "-af \"volume=0dB\"" : sacd_eq, debug);
+                ff_out_fmt, dsd_hq, use_verin_dsd, dsd_dop ? "-af \"volume=0dB\"" : sacd_eq, debug);
             if (!in_fp) goto track_advance;
             using_popen = true;
             eff_surround_ch = (sacd_ch == 6) ? 6 : 0;
