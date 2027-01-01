@@ -658,9 +658,12 @@ class Bel2TuiPlayer:
         self.centroid_x = 0.0
         self.centroid_y = 0.0
 
-        # BEL2 a=k clock telemetry
+        # BEL2 a=k clock & output device telemetry
         self.dac_buf_ms = -1
         self.dac_lat_ms = -1
+        self.hw_rate_hz = 0
+        self.hw_route = ""
+        self.hw_dev_name = ""
         self.last_clock_q = 0.0
         self.clock_synced_for_gen = -1
         self.force_clock_sync = False
@@ -1038,13 +1041,22 @@ class Bel2TuiPlayer:
             pass
 
     def _handle_bel2_apc_reply(self, payload: str):
-        # Example: "Ai=77;OK,T=1240000,B=62,L=195,U=0,D=0"
+        # Example: "Ai=77;OK,T=1240000,B=62,L=195,R=48000,O=Spatial,N=AirPods Max,U=0,D=0"
         if not payload.startswith("A") or "OK" not in payload:
             return
         mb = re.search(r"B=(\d+)", payload)
         ml = re.search(r"L=(\d+)", payload)
+        mr = re.search(r"R=(\d+)", payload)
+        mo = re.search(r"O=([A-Za-z0-9_-]+)", payload)
+        mn = re.search(r"N=([^,;]+)", payload)
         if ml:
             self.dac_lat_ms = int(ml.group(1))
+        if mr:
+            self.hw_rate_hz = int(mr.group(1))
+        if mo:
+            self.hw_route = mo.group(1)
+        if mn:
+            self.hw_dev_name = mn.group(1).strip()
         if mb:
             self.dac_buf_ms = int(mb.group(1))
             if self.force_clock_sync or (not self.has_saved_sync and self.clock_synced_for_gen != self.play_gen):
@@ -1183,8 +1195,31 @@ class Bel2TuiPlayer:
         fstr = (" [" + ",".join(flags) + "]") if flags else ""
         pk_lbl = "Pk:Sticky" if self.sticky_peaks else "Pk:Decay"
         eq_lbl = EQ_PRESETS[self.eq_idx][0]
-        out_lbl = "CLI" if self.extra_play_args else OUTPUT_PROFILES[self.out_idx][0]
-        hdr = f" BEL2 | {mode_lbl} | {out_lbl} | EQ:{eq_lbl} | {pk_lbl} | {state_lbl}{fstr} | Vol {int(round(self.gain * 100))}% | {len(self.tracks)} tracks "
+        if self.extra_play_args:
+            # Summarize active CLI rate/fmt/dsd-out flags cleanly
+            cli_r, cli_f, cli_d = "", "", ""
+            ea = self.extra_play_args
+            for ei, tok in enumerate(ea):
+                if tok == "--rate" and ei + 1 < len(ea):
+                    cli_r = f"{int(ea[ei + 1]) / 1000:g}k"
+                elif tok.startswith("--hires="):
+                    cli_r = f"{int(tok.split('=', 1)[1]) / 1000:g}k"
+                elif tok == "--hires":
+                    cli_r = "192k"
+                elif tok == "--fmt" and ei + 1 < len(ea):
+                    cli_f = ea[ei + 1]
+                elif tok == "--dsd-out" and ei + 1 < len(ea):
+                    cli_d = ea[ei + 1].upper()
+            out_lbl = " ".join(x for x in (cli_d or "PCM", cli_f, cli_r) if x) or "CLI"
+        else:
+            out_lbl = OUTPUT_PROFILES[self.out_idx][0]
+        if self.hw_dev_name or self.hw_route:
+            hw_r = f"{self.hw_rate_hz / 1000:g}k" if self.hw_rate_hz > 0 else ""
+            dev_short = self.hw_dev_name[:14] if self.hw_dev_name else "DAC"
+            dac_lbl = f" -> {dev_short} ({self.hw_route or 'Out'} {hw_r})".replace(" )", ")")
+        else:
+            dac_lbl = ""
+        hdr = f" BEL2 | {mode_lbl} | {out_lbl}{dac_lbl} | EQ:{eq_lbl} | {pk_lbl} | {state_lbl}{fstr} | Vol {int(round(self.gain * 100))}% "
         stdscr.addnstr(0, 0, hdr.ljust(w), w, c_hdr)
 
         right_w = 44 if w >= 104 else (38 if w >= 88 else 0)
