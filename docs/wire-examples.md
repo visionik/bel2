@@ -36,6 +36,25 @@ T -> C: \x1b_Ai=10,T=18500,B=41,U=0,D=0;OK\x1b\\
 C -> T: \x1b_Aa=c,i=10,q=2\x1b\\
 ```
 
+### 2.1 Positioned Streams (Object-Style Audio, **OPTIONAL**)
+
+With `--pos 1,0,0`, `bel2-play` can emit this direct stereo open:
+
+```text
+C -> T: \x1b_Aa=o,i=10,d=out,f=opus,r=48000,c=2,l=60,g=1.00,X=1.00,Y=0.00,Z=0.00,t=d,q=2\x1b\\
+```
+
+`X`, `Y` and `Z` are floats in meters: listener at origin, +X right, +Y up, -Z front. Z defaults to -1 when only some coordinates are given. Each mono/stereo stream is one positioned object; multiple objects use multiple concurrent streams, not per-object metadata within a stream. The vestty macOS host (deftai/libvestty) renders positioned streams with HRTF and applies AirPods head tracking to listener orientation on macOS 14+.
+
+The `bel2-play --orbit-test` path opens a mono stream and sends live `a=p` updates at 25 Hz, for example:
+
+```text
+C -> T: \x1b_Aa=o,i=20,d=out,f=opus,r=48000,c=1,l=40,g=1.00,X=0.00,Y=0.00,Z=-2.00,t=d,q=2\x1b\\
+C -> T: \x1b_Aa=p,i=20,X=2.00,Y=0.00,Z=0.00,q=2\x1b\\
+```
+
+These are BEL2-native positioned streams, not Dolby Atmos object metadata.
+
 ---
 
 ## 3. Cached One-Shot UI Sound Effect (`a=t` + `a=u`)
@@ -93,6 +112,20 @@ T -> C: \x1b_Ai=10,t=s,r=48000,c=2;OK\x1b\\
 C -> T: \x1b_Aa=c,i=10,q=2\x1b\\
 ```
 
+### 5.1 Hi-Res PCM and DoP Sender Opens (Optional)
+
+These opens follow `bel2-play`'s hi-res SHM path. Each uses a 192-byte header plus a 4194304-byte ring (`S=4194496`). `<base64-shm-name>` is a placeholder for the base64-encoded POSIX SHM name (`/b2h<pid>`), not literal wire bytes.
+
+```text
+# Hi-res stereo PCM: signed 24-bit little-endian, 3 bytes/sample
+C -> T: \x1b_Aa=o,i=10,d=out,f=s24le,r=192000,c=2,y=stereo,g=1.00,t=s,S=4194496,q=2;<base64-shm-name>\x1b\\
+
+# DoP v1.1: DSD64 in 24-bit samples at 176400 Hz, gain forced to 1.00
+C -> T: \x1b_Aa=o,i=10,d=out,f=dop,r=176400,c=2,y=stereo,g=1.00,t=s,S=4194496,q=2;<base64-shm-name>\x1b\\
+```
+
+DoP **MUST** reach a DoP-capable DAC bit-exact, with no gain, mixing, resampling, dithering or muting. The sender disables channel muting on this path.
+
 ---
 
 ## 6. Synced Subtitles & Streaming Live Captions (`a=s`)
@@ -128,3 +161,16 @@ T -> C: \x1b_Ai=30,r=48000,c=6,y=5.1;OK\x1b\\
 # T -> C: \x1b_Ai=30,r=48000,c=2,y=stereo;OK\x1b\\
 # (Client downmixes to stereo before Opus encoding to save SSH bandwidth!)
 ```
+
+The **OPTIONAL** 7.1.4 layout uses `c=12,y=7.1.4` with channel order `FL, FR, FC, LFE, BL, BR, SL, SR, TFL, TFR, TBL, TBR`. Senders **SHOULD** send that layout key; receivers **MAY** infer it from `c=12`. The vestty macOS host renders virtual HRTF speakers on headphones/2ch output or discrete channels to a multichannel DAC. 7.1.4 streams **SHOULD** use PCM formats (`s16le`, `s24le`, `f32le`) or `t=s` SHM. Layouts 5.1.2 and 5.1.4 are not defined in this version.
+
+---
+
+## 8. E-AC-3 JOC (Dolby Atmos) Passthrough (**OPTIONAL**)
+
+```text
+C -> T: \x1b_Aa=o,i=40,d=out,f=eac3,r=48000,c=8,y=7.1,t=d\x1b\\
+C -> T: \x1b_Aa=w,i=40,n=0,q=2;<base64 E-AC-3 frame>\x1b\\
+```
+
+`<base64 E-AC-3 frame>` is a placeholder, not literal wire bytes. Each `a=w` carries one E-AC-3 frame (1536 samples), including E-AC-3 JOC. The vestty macOS host passes it to macOS `AVSampleBufferAudioRenderer`, which decodes and renders Atmos objects; BEL2 carries no per-object metadata on this path. Terminals **MUST NOT** advertise `eac3` unless the platform can decode/render it.

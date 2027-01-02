@@ -93,9 +93,9 @@ Term -> Client:  ESC _ A i=1,v=1,d=play+capture,f=opus+s16le+f32le,r=48000,c=2,t
 |---|---|---|
 | `v` | uint | Protocol major version (`1` for v0.1/v1.x) |
 | `d` | `+`-list | Supported directions: `play`, `capture`, `duplex` |
-| `f` | `+`-list | Supported formats: `opus`, `s16le`, `f32le` (and optionally `ogg`, `wav` for `a=t` clips) |
-| `r` | `+`-list | Preferred/supported sample rates in Hz (e.g. `48000` or `48000+44100+24000+16000`) |
-| `c` | uint | Max channels supported (`2` mandatory baseline; `6`/`8`/up to `255` OPTIONAL for multi-channel hosts) |
+| `f` | `+`-list | Supported formats: `opus`, `s16le`, `f32le`; **OPTIONAL** `s24le`, `dop`, `eac3` when supported (Section 5), and optionally `ogg`, `wav` for `a=t` clips |
+| `r` | `+`-list | Preferred/supported sample rates in Hz (e.g. `48000` or `48000+44100+24000+16000`). PCM formats **MAY** use **OPTIONAL** higher rates (`88200`, `96000`, `176400`, `192000`, `352800`, `384000`), advertised here when supported |
+| `c` | uint | Max channels supported (`2` mandatory baseline; `6`/`8`, `12` for 7.1.4, or up to `255` with `y=discrete` are **OPTIONAL**) |
 | `y` | `+`-list | Optional supported channel layouts (e.g. `mono+stereo+quad+5.1+7.1+foa+discrete`; omitted = `mono+stereo`) |
 | `t` | `+`-list | Supported transports: `d` (direct inline), `s` (POSIX SHM ring), `f` (file path for `a=t`) |
 | `E` | `+`-list | Supported capture DSP features: `aec` (echo cancel), `ns` (noise suppress), `agc` (auto gain), `vad` (voice activity) |
@@ -112,14 +112,20 @@ Term -> Client:  ESC _ A i=1,v=1,d=play+capture,f=opus+s16le+f32le,r=48000,c=2,t
 | `s16le` | Signed 16-bit little-endian interleaved PCM | **MUST** be supported by all terminals (zero-dependency baseline; ideal for local `t=s` SHM and short clips). |
 | `opus` | Raw RFC 6716 Opus packets (1 packet per `a=w` / `a=r` frame, RECOMMENDED 20 ms at 48 kHz) | **SHOULD** be supported by all terminals (**REQUIRED** for acceptable SSH & 2-way voice bandwidth). |
 | `f32le` | IEEE-754 32-bit float little-endian interleaved PCM (`[-1.0, +1.0]`) | **MAY** be supported (convenient for SDL3 `SDL_AUDIO_F32` and WebAudio/DSP engines). |
+| `s24le` | Signed 24-bit little-endian interleaved PCM (3 bytes/sample) | **OPTIONAL**; terminals **MAY** support it. |
+| `dop` | DoP v1.1: DSD64 (2.8224 MHz) packed into 24-bit samples (3 bytes/sample) at `r=176400` | **OPTIONAL**; terminals **MAY** support it only with a bit-exact output path to a DoP-capable DAC. |
+| `eac3` | One E-AC-3 frame (1536 samples) per `a=w`, including E-AC-3 JOC (Dolby Atmos) | **OPTIONAL**; terminals **MAY** support it, but **MUST NOT** advertise `eac3` unless the platform can decode/render it. |
 
+- **Atmos passthrough:** The vestty macOS host (deftai/libvestty) passes `eac3` to macOS `AVSampleBufferAudioRenderer`, which decodes and renders the Atmos objects. BEL2 carries no per-object metadata for this path.
+- **DoP integrity:** The `f=dop` payload **MUST** be passed through bit-exact, with no gain, mixing, resampling, dithering or muting. A terminal **MUST NOT** advertise `dop` in `a=q` `f=` unless its output path can deliver it bit-exact to a DoP-capable DAC. Native (non-DoP) DSD and DSD128 or higher are not defined in this version.
+- **Hi-res PCM and DoP:** These **OPTIONAL** formats are implemented in the vestty macOS host (deftai/libvestty). `bel2-play` and `bel2-tui` emit `s24le` and `dop` on the hi-res zero-compression SHM path (`t=s`). For PCM over SHM, the sender offers `--hires[=88200|96000|176400|192000]` and `--rate` up to 384000 Hz, with `c=2`, `c=6,y=5.1` or `c=8,y=7.1`.
 - **Opus framing:** Each `a=w` or `a=r` message with `f=opus` carries **exactly one** raw RFC 6716 Opus packet (typically 10 ms or 20 ms; 20 ms is RECOMMENDED). No Ogg container overhead is added on streaming frames.
 - **Opus DTX (Discontinuous Transmission):** During silence, senders MAY omit `a=w` / `a=r` frames or send 1–2 byte DTX comfort-noise frames; receivers **MUST** advance the stream clock smoothly using sequence numbers (`n=`) and/or PTS (`T=`).
-- **Hard-clip protection:** Terminals **MUST** soft-limit or clamp summed mixed samples to `[-1.0, +1.0]` before handing buffers to the OS audio output device.
+- **Hard-clip protection (PCM only):** Terminals **MUST** soft-limit or clamp summed mixed samples to `[-1.0, +1.0]` before handing buffers to the OS audio output device.
 
 ### 5.1 Optional Multi-Channel Audio & Layouts (`c=`, `y=`)
 
-Terminals **MUST** support mono (`c=1`) and stereo (`c=2`). Multi-channel playback and capture (`c=3..8` standard layouts, or `c=1..255` with `y=discrete`) are **OPTIONAL** and advertised in `a=q` via `c=` and `y=`.
+Terminals **MUST** support mono (`c=1`) and stereo (`c=2`). Multi-channel playback and capture (`c=3..8` standard layouts, `c=12` for 7.1.4, or `c=1..255` with `y=discrete`) are **OPTIONAL** and advertised in `a=q` via `c=` and `y=`.
 
 | `y=` Layout | Channels (`c=`) | Channel Order |
 |---|---|---|
@@ -128,8 +134,11 @@ Terminals **MUST** support mono (`c=1`) and stereo (`c=2`). Multi-channel playba
 | `quad` | `4` | `FL, FR, BL, BR` |
 | `5.1` | `6` | `FL, FR, FC, LFE, BL, BR` (SMPTE / Vorbis mapped per RFC 7845 Family 1) |
 | `7.1` | `8` | `FL, FR, FC, LFE, BL, BR, SL, SR` (SMPTE / RFC 7845 Family 1) |
+| `7.1.4` (**OPTIONAL**) | `12` | `FL, FR, FC, LFE, BL, BR, SL, SR, TFL, TFR, TBL, TBR` (four overhead height channels) |
 | `foa` | `4` | First-Order Ambisonics (ACN channel order, SN3D normalization — RFC 8486) |
 | `discrete` | `1..255` | Unmapped discrete channels (multi-input interfaces / DAWs, typically over `t=s` SHM) |
+
+The `7.1.4` height layout is **OPTIONAL**; `5.1.2` and `5.1.4` are not defined in this version. Senders **SHOULD** send `y=7.1.4` with `c=12`; receivers **MAY** infer the layout from `c=12`. The vestty macOS host renders the 12-channel bed as virtual HRTF speakers on headphones/2ch output or discretely to a multichannel DAC. 7.1.4 streams **SHOULD** use PCM formats (`s16le`, `s24le`, `f32le`) or `t=s` SHM.
 
 - **Opus multi-channel encoding:** For `f=opus` with `c > 2`, frames **MUST** use RFC 7845 Opus Multistream packets matching the standard channel mapping family for `y=` (Family 1 for `quad`/`5.1`/`7.1`, Family 2 for `foa`, Family 255 for `discrete`).
 - **Graceful stereo fallback:** If a client opens `a=o,c=6,y=5.1` on a stereo-only (`c=2`) terminal, the terminal **MAY** either:
@@ -154,14 +163,15 @@ ESC _ A a=o,i=10,d=out,f=opus,r=48000,c=2,l=40,g=1.0,R=game,t=d ESC \
 |---|---|---|
 | `i` | *(required)* | Unique 32-bit unsigned stream ID within this pane |
 | `d` | `out` | `out` (1-way playback), `in` (1-way mic capture), `duplex` (synchronized 2-way playback + capture sharing AEC reference) |
-| `f` | `s16le` | Codec format (`opus`, `s16le`, `f32le`) |
-| `r` | `48000` | Sample rate in Hz (`16000`, `24000`, `44100`, `48000`; Opus always decodes at `48000` or requested rate) |
-| `c` | `2` (out) / `1` (in) | Channel count (`1` or `2` mandatory; `3..8` or `1..255` OPTIONAL — Section 5.1) |
-| `y` | inferred from `c` | Optional channel layout: `mono`, `stereo`, `quad`, `5.1`, `7.1`, `foa`, `discrete` |
+| `f` | `s16le` | Codec format (`opus`, `s16le`, `f32le`; **OPTIONAL** `s24le`, `dop`, `eac3`, per Section 5) |
+| `r` | `48000` | Sample rate in Hz (`16000`, `24000`, `44100`, `48000`; Opus always decodes at `48000` or requested rate). PCM formats **MAY** use **OPTIONAL** higher rates (`88200`, `96000`, `176400`, `192000`, `352800`, `384000`) advertised in `a=q` `r=`; `dop` uses `176400` |
+| `c` | `2` (out) / `1` (in) | Channel count (`1` or `2` mandatory; `3..8`, `12` for 7.1.4, or `1..255` with `y=discrete` are **OPTIONAL**, per Section 5.1) |
+| `y` | inferred from `c` | **OPTIONAL** channel layout: `mono`, `stereo`, `quad`, `5.1`, `7.1`, `7.1.4`, `foa`, `discrete` |
 | `t` | `d` | Transport: `d` (direct inline base64), `s` (POSIX SHM ring buffer — Section 8) |
 | `l` | `40` | Target jitter-buffer playout latency in milliseconds (`10..500`) |
 | `g` | `1.0` | Linear gain multiplier (`0.0..1.0`; terminals **MUST** clamp > `1.0` to `1.0`) |
 | `P` | `0.0` | Stereo balance/pan (`-1.0` full left .. `0.0` center .. `+1.0` full right) |
+| `X`, `Y`, `Z` | *(none)* | **OPTIONAL** positioned streams (object-style audio): floats in meters, listener at origin, +X right, +Y up, -Z front. When only some coordinates are given, Z defaults to -1. One mono/stereo stream is one positioned object; multiple objects use concurrent streams, not per-object metadata within one stream. Live moves use the same keys on `a=p` (Section 6.4) |
 | `R` | `media` | Audio role hint: `media`, `game`, `voice`, `sfx` (informs OS audio session category & ducking) |
 | `E` | *(none)* | Requested capture DSP (`in`/`duplex` only): `+`-separated subset of `aec`, `ns`, `agc`, `vad` |
 | `W` | `16` | Initial capture credit window in frames (`in`/`duplex` only — Section 7.2) |
@@ -213,6 +223,9 @@ ESC _ A a=p,i=10,g=0.65,P=-0.2,S=play,M=0,q=2 ESC \
 | `g` | Gain `0.0..1.0` |
 | `P` | Stereo pan `-1.0..+1.0` |
 | `M` | `0` (unmute) or `1` (mute) |
+| `X`, `Y`, `Z` | **OPTIONAL** live position updates in meters, using the same coordinates as `a=o` |
+
+**OPTIONAL** positioned streams (object-style audio) use `X`, `Y`, `Z` on `a=o` and `a=p`. `bel2-play --pos X,Y,Z` positions a stream; `--orbit-test` sends live `a=p` updates at 25 Hz. The vestty macOS host uses `AVAudioEnvironmentNode` with `.HRTFHQ` and applies AirPods head tracking to listener orientation via `CMHeadphoneMotionManager` on macOS 14+. This is BEL2-native stream positioning, not Dolby Atmos object metadata over BEL2.
 
 ### 6.5 Cached One-Shot Sound Effects (`a=t` Upload + `a=u` Trigger)
 
