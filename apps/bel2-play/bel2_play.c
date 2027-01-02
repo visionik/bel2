@@ -547,16 +547,16 @@ static bool vest_audio_load(vest_audio_api_t *api) {
     return true;
 }
 
-static int run_dsd_benchmark(int target_sr, bool hq_mode) {
+static int run_dsd_benchmark(int target_sr, bool hq_mode, int channels) {
     vest_audio_api_t api;
     if (!vest_audio_load(&api)) {
         fprintf(stderr, "[bench-dsd] ERROR: could not dlopen libvest_audio.dylib\n");
         return 1;
     }
-    /* 1.0 second of stereo DSD64 (2.8224 MHz * 2ch / 8 = 705,600 bytes) in 14,112-byte (20ms) chunks */
-    const int ch = 2;
-    const size_t chunk_bytes = 14112; /* 20 ms stereo DSD64 */
-    const int n_chunks = 50;          /* 1.000 s total */
+    /* 1.0 second of DSD64 (2.8224 MHz * ch / 8 bytes/sec) in 20ms chunks */
+    const int ch = (channels == 6) ? 6 : 2;
+    const size_t chunk_bytes = (size_t)(7056 * ch); /* 20 ms DSD64 @ ch channels */
+    const int n_chunks = 50;                        /* 1.000 s total */
     uint8_t *dsd = (uint8_t *)malloc(chunk_bytes);
     if (!dsd) return 1;
     for (size_t i = 0; i < chunk_bytes; i++) dsd[i] = (uint8_t)((i & 1) ? 0x69 : 0x96);
@@ -582,8 +582,8 @@ static int run_dsd_benchmark(int target_sr, bool hq_mode) {
     api.machine_free(m);
     double ms = (double)dt_us / 1000.0;
     double rt = (ms > 0.0) ? (1000.0 / ms) : 0.0;
-    printf("[bench-dsd] Verin libvest_audio (%s, cached 256-tap byte-LUT + 64-phase polyphase -> %d Hz s24le 2ch): 1.0s audio in %.1f ms (%.2fx real-time, %zu bytes out)\n",
-        hq_mode ? "hq" : "fast", target_sr, ms, rt, total_out);
+    printf("[bench-dsd] Verin libvest_audio (%s, cached 256-tap byte-LUT + 64-phase polyphase -> %d Hz s24le %dch): 1.0s audio in %.1f ms (%.2fx real-time, %zu bytes out)\n",
+        hq_mode ? "hq" : "fast", target_sr, ch, ms, rt, total_out);
     free(dsd);
     dlclose(api.dl);
     return 0;
@@ -1320,7 +1320,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     if (do_bench_dsd) {
-        return run_dsd_benchmark(hires_rate > 0 ? hires_rate : 88200, dsd_hq);
+        return run_dsd_benchmark(hires_rate > 0 ? hires_rate : 88200, dsd_hq, surround_ch == 6 ? 6 : 2);
     }
     if (mic_loopback) {
         return run_mic_loopback(stream_id, gain, captions);
